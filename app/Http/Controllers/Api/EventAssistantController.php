@@ -3,12 +3,17 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\Event;
-use App\Models\Registration;
-use App\Models\Course;
-use App\Models\CourseEnrollment;
-use App\Models\EProduct;
-use App\Models\EProductPurchase;
+use App\Services\Ai\AssistantSettings;
+use App\Services\Ai\DeterministicResponder;
+use App\Services\Ai\GeminiClient;
+use App\Services\Ai\KnowledgeBase;
+use App\Services\Ai\LocalIntentEngine;
+use App\Services\Ai\PromptBuilder;
+use App\Services\Ai\PromptGuard;
+use App\Services\Ai\QueryRouter;
+use App\Services\Ai\RouteDecision;
+use App\Services\Ai\SseOutput;
+use App\Services\Ai\TransactionLookup;
 use Illuminate\Http\Request;
 use Laravel\Sanctum\PersonalAccessToken;
 
@@ -40,506 +45,65 @@ use Laravel\Sanctum\PersonalAccessToken;
  */
 class EventAssistantController extends Controller
 {
-    private const CS_PHONE = '+62 898-5477-864';
-    private const CS_WA_URL = 'https://wa.me/628985477864?text=Halo%20Admin%20Customer%20Service%20Amania,%20saya%20membutuhkan%20bantuan%20terkait%20platform%20Amania.';
+    /**
+     * Jawaban LLM yang lebih pendek dari ini dianggap terpotong (mis. Gemini berhenti setelah 1 token: "Halo").
+     * Ditemukan saat evaluasi: pengguna hanya menerima "Halo". Jawaban seperti itu dilanjutkan oleh mesin lokal.
+     */
+    private const MIN_ANSWER_CHARS = 8;
 
-    public function chat(Request $request)
+    public function __construct(
+        private AssistantSettings $settings,
+        private KnowledgeBase $knowledge,
+        private TransactionLookup $transactions,
+        private LocalIntentEngine $local,
+        private PromptBuilder $prompts,
+        private GeminiClient $gemini,
+        private PromptGuard $guard,
+        private QueryRouter $router,
+        private DeterministicResponder $responder,
+    ) {
+    }
+
+    /**
+     * Jawaban baku untuk permintaan yang diblokir penjaga prompt injection.
+     * LLM TIDAK dipanggil sama sekali (tanpa biaya token, tanpa risiko). Kejadian dicatat untuk ditinjau admin.
+     */
+    private function blockedResponse(Request $request, string $message, $user, string $label, float $startedAt)
     {
-        $request->validate([
-            'message'    => 'required|string|max:2000',
-            'session_id' => 'nullable|string|max:100',
-            'history'    => 'nullable|array|max:10',
+        $logEnabled = (bool) $this->settings->all()['log_conversations'];
+        $messageId = (string) \Illuminate\Support\Str::uuid();
+        $sessionId = $request->input('session_id');
+        $ip = $request->ip();
+        $reply = $this->guard->refusalMessage();
+
+        \Illuminate\Support\Facades\Log::notice('AI assistant: permintaan diblokir (prompt injection)', [
+            'pattern' => $label, 'user_id' => $user?->id, 'ip' => $ip,
         ]);
 
-        $message = trim($request->input('message'));
-
-        // 1. Resolve User jika request membawa Bearer Token
-        $user = null;
-        $authHeader = $request->header('Authorization');
-        if ($authHeader && str_starts_with($authHeader, 'Bearer ')) {
-            $rawToken = substr($authHeader, 7);
-            $tokenModel = PersonalAccessToken::findToken($rawToken);
-            if ($tokenModel) {
-                $user = $tokenModel->tokenable;
-            }
-        }
-
-        try {
-            // 2. Ekstraksi Entitas Transaksional Dinamis (Ticket Code / Invoice Reference)
-            $queriedData = $this->extractQueriedTransaction($message);
-
-            // 3. Bangun Konteks Multi-Domain Knowledge RAG & Data Transaksional
-            $ragContext = $this->buildKnowledgeContext();
-            $transactionalContext = $this->buildTransactionalContext($user, $queriedData);
-        } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('EventAssistant context build warning: ' . $e->getMessage());
-            $queriedData = ['ticket' => null, 'course_enrollment' => null, 'eproduct_purchase' => null];
-            $ragContext = '';
-            $transactionalContext = '';
-        }
-
-        // 4. Periksa Ketersediaan Google Gemini API
-        $geminiApiKey = config('services.gemini.api_key') ?? env('GEMINI_API_KEY');
-        $model = config('services.gemini.model') ?? env('GEMINI_MODEL', 'gemini-2.5-flash');
-
-        if ($geminiApiKey) {
-            $systemPrompt = $this->buildSystemPrompt($ragContext, $transactionalContext, $user, $queriedData);
-            
-            $history = $request->input('history', []);
-            $contents = [];
-            foreach (array_slice($history, -8) as $msg) {
-                $role = ($msg['role'] ?? 'user') === 'user' ? 'user' : 'model';
-                $contents[] = [
-                    'role'  => $role,
-                    'parts' => [['text' => $msg['content'] ?? '']],
-                ];
-            }
-            $contents[] = [
-                'role'  => 'user',
-                'parts' => [['text' => $message]],
-            ];
-
-            $payload = [
-                'system_instruction' => [
-                    'parts' => ['text' => $systemPrompt],
-                ],
-                'contents' => $contents,
-                'generationConfig' => [
-                    'temperature'     => 0.7,
-                    'topP'            => 0.9,
-                    'maxOutputTokens' => 1200,
-                ],
-            ];
-
-            $url = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':streamGenerateContent?alt=sse&key=' . $geminiApiKey;
-
-            $testCh = curl_init($url);
-            curl_setopt($testCh, CURLOPT_POST, 1);
-            curl_setopt($testCh, CURLOPT_POSTFIELDS, json_encode($payload));
-            curl_setopt($testCh, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
-            curl_setopt($testCh, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($testCh, CURLOPT_TIMEOUT, 30);
-            $testResponse = curl_exec($testCh);
-            $httpCode = curl_getinfo($testCh, CURLINFO_HTTP_CODE);
-            $curlErr = curl_error($testCh);
-            curl_close($testCh);
-            if ($httpCode !== 200) {
-                \Illuminate\Support\Facades\Log::warning("Gemini API returned HTTP $httpCode (Error: $curlErr). Response: " . substr($testResponse, 0, 500));
-            }
-
-            if ($httpCode === 200 && $testResponse) {
-                return response()->stream(function () use ($testResponse) {
-                    echo ":" . str_repeat(" ", 2048) . "\n\n";
-                    if (ob_get_level() > 0) ob_flush();
-                    flush();
-
-                    $lines = explode("\n", $testResponse);
-                    foreach ($lines as $line) {
-                        if (str_starts_with($line, 'data: ')) {
-                            $jsonStr = substr($line, 6);
-                            $json = json_decode($jsonStr, true);
-                            if (isset($json['candidates'][0]['content']['parts'][0]['text'])) {
-                                $chunkText = $json['candidates'][0]['content']['parts'][0]['text'];
-                                echo "data: " . json_encode(['chunk' => $chunkText]) . "\n\n";
-                                if (ob_get_level() > 0) ob_flush();
-                                flush();
-                            }
-                        }
-                    }
-                    echo "data: [DONE]\n\n";
-                    if (ob_get_level() > 0) ob_flush();
-                    flush();
-                }, 200, [
-                    'Cache-Control'     => 'no-cache',
-                    'Content-Type'      => 'text/event-stream',
-                    'X-Accel-Buffering' => 'no',
-                    'Connection'        => 'keep-alive',
-                ]);
-            }
-        }
-
-        // 5. Fallback ke Local Hybrid RAG Engine (Zero-downtime, realtime database, dengan fallback CS)
-        return $this->streamLocalHybridRagResponse($message, $user, $queriedData);
-    }
-
-    /**
-     * Ekstraksi kode tiket event atau nomor invoice transaksi dari query pengguna
-     */
-    private function extractQueriedTransaction(string $message): array
-    {
-        $result = [
-            'ticket' => null,
-            'course_enrollment' => null,
-            'eproduct_purchase' => null,
-        ];
-
-        // 1. Deteksi Ticket Code (misal TK-NATION-007)
-        if (preg_match('/TK-[A-Z0-9-]+/i', $message, $m)) {
-            $ticketCode = strtoupper($m[0]);
-            $result['ticket'] = Registration::with('event')->where('ticket_code', $ticketCode)->first();
-        }
-
-        // 2. Deteksi Invoice Kursus (INV-CRS-...)
-        if (preg_match('/INV-CRS-[A-Z0-9-]+/i', $message, $m)) {
-            $ref = strtoupper($m[0]);
-            $result['course_enrollment'] = CourseEnrollment::with('course', 'user')->where('reference', $ref)->first();
-        }
-
-        // 3. Deteksi Invoice E-Product (INV-EP-...)
-        if (preg_match('/INV-EP-[A-Z0-9-]+/i', $message, $m)) {
-            $ref = strtoupper($m[0]);
-            $result['eproduct_purchase'] = EProductPurchase::with(['items.eProduct', 'buyer'])->where('reference', $ref)->first();
-        }
-
-        // 4. Deteksi Invoice umum jika diawali INV-
-        if (preg_match('/INV-[A-Z0-9-]+/i', $message, $m)) {
-            $ref = strtoupper($m[0]);
-            if (!$result['course_enrollment']) {
-                $result['course_enrollment'] = CourseEnrollment::with('course', 'user')->where('reference', $ref)->first();
-            }
-            if (!$result['eproduct_purchase']) {
-                $result['eproduct_purchase'] = EProductPurchase::with(['items.eProduct', 'buyer'])->where('reference', $ref)->first();
-            }
-        }
-
-        return $result;
-    }
-
-    /**
-     * Local Hybrid RAG Engine
-     * Mengimplementasikan Rule Intent Router dan Fallback Customer Service secara presisi
-     */
-    private function streamLocalHybridRagResponse(string $query, $user, array $queriedData)
-    {
-        $q = strtolower($query);
-        $responseChunks = [];
-
-        $hasTicketMatch = !empty($queriedData['ticket']);
-        $hasCourseMatch = !empty($queriedData['course_enrollment']);
-        $hasEproductMatch = !empty($queriedData['eproduct_purchase']);
-
-        // ── INTENT 1: PANCARIAN TRANSAKSI / TIKET / INVOICE SPESIFIK ──
-        if ($hasTicketMatch || $hasCourseMatch || $hasEproductMatch) {
-            $responseChunks[] = "### 🔍 Hasil Pelacakan Data Transaksional Terpadu:\n\n";
-
-            if ($hasTicketMatch) {
-                $reg = $queriedData['ticket'];
-                $ev = $reg->event;
-                $statusLabel = match ($reg->status) {
-                    'verified' => '✅ TERVERIFIKASI (Tiket Aktif)',
-                    'pending'  => '⏳ MENUNGGU VERIFIKASI ADMIN',
-                    'rejected' => '❌ DITOLAK (Perlu Upload Ulang Bukti)',
-                    default    => strtoupper($reg->status),
-                };
-                $badgeColor = $reg->status === 'verified' ? 'green' : ($reg->status === 'pending' ? 'yellow' : 'red');
-
-                $responseChunks[] = "🎟️ **Layanan Webinar / Acara Digital**:\n";
-                $responseChunks[] = "- **Kode Tiket**: `{$reg->ticket_code}`\n";
-                $responseChunks[] = "- **Nama Acara**: " . ($ev ? $ev->title : 'Webinar Amania') . "\n";
-                $responseChunks[] = "- **Nama Peserta**: {$reg->name} ({$reg->email})\n";
-                $responseChunks[] = "- **Tier Tiket**: " . strtoupper($reg->tier ?? 'free') . "\n";
-                $responseChunks[] = "- **Status Saat Ini**: **{$statusLabel}**\n";
-
-                if ($reg->status === 'verified' && $ev && $ev->join_link) {
-                    $responseChunks[] = "- **Link Akses Acara**: [Masuk ke Sesi Live]({$ev->join_link})\n";
-                } elseif ($reg->status === 'rejected') {
-                    $responseChunks[] = "- **Alasan Penolakan**: " . ($reg->rejection_reason ?: 'Bukti transfer tidak jelas/buram.') . "\n";
-                    $responseChunks[] = "  *Silakan upload ulang bukti pembayaran di menu Tiket Aktif atau hubungi Customer Service jika ada kendala.*\n";
-                }
-
-                $card = json_encode([
-                    'type'     => 'ticket',
-                    'title'    => $reg->ticket_code,
-                    'subtitle' => $ev ? $ev->title : 'Tiket Acara',
-                    'badge'    => ['label' => strtoupper($reg->status), 'color' => $badgeColor],
-                    'detail'   => 'Status: ' . $statusLabel,
-                    'link'     => '/events',
-                    'icon'     => $reg->status === 'verified' ? 'check' : ($reg->status === 'pending' ? 'clock' : 'alert'),
-                ]);
-                $responseChunks[] = "\n[CARD:{$card}]\n\n";
-            }
-
-            if ($hasCourseMatch) {
-                $enr = $queriedData['course_enrollment'];
-                $crs = $enr->course;
-                $statusLabel = match ($enr->status) {
-                    'PAID'     => '✅ LUNAS (Akses Materi Terbuka)',
-                    'UNPAID'   => '⏳ BELUM DIBAYAR (Menunggu Pembayaran)',
-                    'EXPIRED'  => '⚠️ KADALUARSA',
-                    default    => strtoupper($enr->status),
-                };
-                $color = $enr->status === 'PAID' ? 'green' : 'yellow';
-
-                $responseChunks[] = "🎓 **Layanan Kursus Online (E-Learning)**:\n";
-                $responseChunks[] = "- **No. Invoice**: `{$enr->reference}`\n";
-                $responseChunks[] = "- **Kursus**: " . ($crs ? $crs->title : 'Kursus Amania') . "\n";
-                $responseChunks[] = "- **Total Biaya**: Rp " . number_format($enr->amount, 0, ',', '.') . "\n";
-                $responseChunks[] = "- **Status Pembayaran**: **{$statusLabel}**\n";
-
-                $card = json_encode([
-                    'type'     => 'course',
-                    'title'    => $enr->reference,
-                    'subtitle' => $crs ? $crs->title : 'Kursus',
-                    'badge'    => ['label' => strtoupper($enr->status), 'color' => $color],
-                    'detail'   => 'Kelas: ' . ($crs ? $crs->title : '-'),
-                    'link'     => $crs ? "/courses/{$crs->slug}" : '/courses',
-                    'icon'     => 'course',
-                ]);
-                $responseChunks[] = "\n[CARD:{$card}]\n\n";
-            }
-
-            if ($hasEproductMatch) {
-                $pur = $queriedData['eproduct_purchase'];
-                $statusLabel = match ($pur->status) {
-                    'PAID'     => '✅ LUNAS (File Materi Siap Diunduh)',
-                    'UNPAID'   => '⏳ BELUM DIBAYAR',
-                    default    => strtoupper($pur->status),
-                };
-                $color = $pur->status === 'PAID' ? 'green' : 'yellow';
-
-                $itemNames = $pur->items->map(fn($i) => $i->eProduct?->title ?? 'Modul E-Product')->implode(', ');
-
-                $responseChunks[] = "📦 **Layanan Modul E-Product Premium**:\n";
-                $responseChunks[] = "- **No. Invoice**: `{$pur->reference}`\n";
-                $responseChunks[] = "- **Produk Digital**: {$itemNames}\n";
-                $responseChunks[] = "- **Total Nominal**: Rp " . number_format($pur->amount, 0, ',', '.') . "\n";
-                $responseChunks[] = "- **Status Transaksi**: **{$statusLabel}**\n";
-
-                $card = json_encode([
-                    'type'     => 'eproduct',
-                    'title'    => $pur->reference,
-                    'subtitle' => $itemNames,
-                    'badge'    => ['label' => strtoupper($pur->status), 'color' => $color],
-                    'detail'   => 'Status: ' . $statusLabel,
-                    'link'     => '/e-products',
-                    'icon'     => 'package',
-                ]);
-                $responseChunks[] = "\n[CARD:{$card}]\n\n";
-            }
-        }
-        // ── INTENT 2: CEK STATUS TRANSAKSI / TIKET SAYA (USER LOGIN / GUEST) ──
-        elseif (str_contains($q, 'tiket saya') || str_contains($q, 'transaksi saya') || str_contains($q, 'status tiket') || str_contains($q, 'status pendaftaran') || str_contains($q, 'pesanan saya')) {
-            if ($user) {
-                $responseChunks[] = "Halo **{$user->name}**! Berikut ringkasan **data transaksional terpadu** di akun Anda:\n\n";
-
-                // 1. Registrasi Webinar
-                $regs = Registration::where('user_id', $user->id)->with('event')->orderBy('created_at', 'desc')->get();
-                if ($regs->isNotEmpty()) {
-                    $responseChunks[] = "🎟️ **Webinar & Seminar Daring**:\n";
-                    foreach ($regs as $r) {
-                        $st = match ($r->status) {
-                            'verified' => '✅ Aktif',
-                            'pending'  => '⏳ Verifikasi',
-                            'rejected' => '❌ Ditolak',
-                            default    => $r->status,
-                        };
-                        $evTitle = $r->event ? $r->event->title : 'Event';
-                        $responseChunks[] = "• **{$evTitle}**\n  Kode: `{$r->ticket_code}` | Tier: " . strtoupper($r->tier ?? 'free') . " | Status: **{$st}**\n";
-                    }
-                    $responseChunks[] = "\n";
-                }
-
-                // 2. Kursus Online
-                $enrs = CourseEnrollment::where('user_id', $user->id)->with('course')->orderBy('created_at', 'desc')->get();
-                if ($enrs->isNotEmpty()) {
-                    $responseChunks[] = "🎓 **Kursus Online Pelatihan**:\n";
-                    foreach ($enrs as $e) {
-                        $st = $e->status === 'PAID' ? '✅ Terdaftar (Lunas)' : '⏳ Belum Dibayar';
-                        $crTitle = $e->course ? $e->course->title : 'Kursus';
-                        $responseChunks[] = "• **{$crTitle}**\n  Invoice: `{$e->reference}` | Status: **{$st}**\n";
-                    }
-                    $responseChunks[] = "\n";
-                }
-
-                // 3. E-Products
-                $purs = EProductPurchase::where('user_id', $user->id)->with('items.eProduct')->orderBy('created_at', 'desc')->get();
-                if ($purs->isNotEmpty()) {
-                    $responseChunks[] = "📦 **Modul E-Products Premium**:\n";
-                    foreach ($purs as $p) {
-                        $st = $p->status === 'PAID' ? '✅ Lunas (Akses Buka)' : '⏳ Belum Dibayar';
-                        $itemsStr = $p->items->map(fn($it) => $it->eProduct?->title ?? 'Modul')->implode(', ');
-                        $responseChunks[] = "• **{$itemsStr}**\n  Invoice: `{$p->reference}` | Status: **{$st}**\n";
-                    }
-                    $responseChunks[] = "\n";
-                }
-
-                if ($regs->isEmpty() && $enrs->isEmpty() && $purs->isEmpty()) {
-                    $responseChunks[] = "Anda belum memiliki riwayat transaksi di platform Amania.\nSilakan jelajahi [Katalog Event](/events), [Kursus Online](/courses), atau [E-Products](/e-products) untuk mulai beraktivitas!\n";
-                }
-            } else {
-                $responseChunks[] = "Untuk memeriksa transaksi atau tiket Anda secara otomatis, silakan **[Masuk ke Akun Anda](/login)**.\n\n";
-                $responseChunks[] = "💡 *Tips untuk Pengunjung Guest*: Anda juga dapat langsung mengetikkan kode tiket atau nomor invoice Anda di sini (contoh: `Cek tiket TK-NATION-007` atau `Cek invoice INV-EP-...`).\n";
-            }
-        }
-        // ── INTENT 3: ESKALASI PERTANYAAN KOMPLEKS & FALLBACK CUSTOMER SERVICE ──
-        elseif (
-            str_contains($q, 'customer service') || str_contains($q, 'cs') || str_contains($q, 'admin') || str_contains($q, 'bantuan') ||
-            str_contains($q, 'komplain') || str_contains($q, 'sengketa') || str_contains($q, 'salah transfer') || str_contains($q, 'gagal bayar') ||
-            str_contains($q, 'lupa password') || str_contains($q, 'refund') || str_contains($q, 'pengembalian dana') ||
-            str_contains($q, 'kerja sama') || str_contains($q, 'b2b') || str_contains($q, 'instruktur') ||
-            str_contains($q, 'kendala') || str_contains($q, 'masalah') || str_contains($q, 'error')
-        ) {
-            $responseChunks[] = "### 💬 Layanan Eskalasi Bantuan Customer Service\n\n";
-            $responseChunks[] = "Terima kasih atas pertanyaan Anda. Sejalan dengan batasan sistem layanan informasi otomatis kami, untuk pertanyaan yang lebih mendalam, kendala teknis akun spesifik, penyesuaian nominal transaksi, permohonan pengembalian dana (refund), maupun permintaan khusus yang memerlukan tindakan administratif manusia, silakan langsung menghubungi **Customer Service Resmi Platform Amania**.\n\n";
-            $responseChunks[] = "Tim Customer Service kami siap melayani Anda secara langsung:\n";
-            $responseChunks[] = "- 📱 **WhatsApp Resmi**: [" . self::CS_PHONE . "](" . self::CS_WA_URL . ")\n";
-            $responseChunks[] = "- ⏰ **Jam Operasional**: Setiap hari (08.00 – 21.00 WIB)\n";
-            $responseChunks[] = "- 🌐 **Halaman Pusat Bantuan**: [Pusat Bantuan Amania](/support)\n\n";
-            $responseChunks[] = "Silakan klik tombol di bawah untuk langsung terhubung dengan tim Customer Service via WhatsApp:\n\n";
-
-            $csCard = json_encode([
-                'type'     => 'cs',
-                'title'    => 'Hubungi Customer Service Amania',
-                'subtitle' => 'Chat Langsung dengan Tim Human Support',
-                'badge'    => ['label' => 'Bantuan Cepat', 'color' => 'green'],
-                'detail'   => 'WhatsApp: ' . self::CS_PHONE,
-                'link'     => self::CS_WA_URL,
-                'icon'     => 'headset',
-            ]);
-            $responseChunks[] = "[CARD:{$csCard}]\n";
-        }
-        // ── INTENT 4: WEBINAR / EVENT & SISA KUOTA ──
-        elseif (str_contains($q, 'webinar') || str_contains($q, 'event') || str_contains($q, 'seminar') || str_contains($q, 'acara') || str_contains($q, 'workshop') || str_contains($q, 'kuota') || str_contains($q, 'jadwal')) {
-            $events = Event::orderBy('start_time', 'asc')->get();
-            $responseChunks[] = "### 📅 Penyelenggaraan Webinar & Seminar Daring Amania:\n\n";
-            $responseChunks[] = "Berikut jadwal kegiatan webinar terkini beserta **status sisa kuota kursi real-time**:\n\n";
-
-            foreach ($events as $ev) {
-                $regCount = Registration::where('event_id', $ev->id)->whereIn('status', ['verified', 'pending'])->count();
-                $rem = max(0, ($ev->quota ?? 100) - $regCount);
-                $priceStr = $ev->basic_price == 0 ? 'GRATIS' : 'Rp ' . number_format($ev->basic_price, 0, ',', '.');
-                $statusQuota = $rem <= 10 ? "🔥 **Hampir Penuh!**" : "Tersedia";
-
-                $responseChunks[] = "• **[{$ev->title}](/events/{$ev->slug})**\n";
-                $responseChunks[] = "  - ⏰ Jadwal: " . ($ev->start_time ? $ev->start_time->format('d M Y, H:i') . ' WIB' : 'TBA') . "\n";
-                $responseChunks[] = "  - 📍 Venue: {$ev->venue}\n";
-                $responseChunks[] = "  - 💰 Biaya: {$priceStr} (Tier Premium: Rp " . number_format($ev->premium_price ?? 0, 0, ',', '.') . ")\n";
-                $responseChunks[] = "  - 👥 Sisa Kuota: **{$rem} slot kursi** ({$statusQuota})\n\n";
-
-                $card = json_encode([
-                    'type'     => 'event',
-                    'title'    => $ev->title,
-                    'subtitle' => "Sisa Kuota: {$rem} kursi | Biaya: {$priceStr}",
-                    'badge'    => ['label' => "{$rem} Slot", 'color' => $rem <= 10 ? 'red' : 'blue'],
-                    'detail'   => $ev->venue,
-                    'link'     => "/events/{$ev->slug}",
-                    'icon'     => 'calendar',
-                ]);
-                $responseChunks[] = "[CARD:{$card}]\n";
-            }
-        }
-        // ── INTENT 5: E-PRODUCTS PREMIUM (MODUL KOMERSIAL) ──
-        elseif (str_contains($q, 'e-product') || str_contains($q, 'eproduct') || str_contains($q, 'e product') || str_contains($q, 'modul') || str_contains($q, 'ebook') || str_contains($q, 'e-book') || str_contains($q, 'e book') || str_contains($q, 'template') || str_contains($q, 'buku')) {
-            $eproducts = EProduct::where('is_published', true)->with('category')->get();
-            $responseChunks[] = "### 📦 Modul Komersial E-Products Premium Amania:\n\n";
-            $responseChunks[] = "Produk digital siap pakai dengan sistem **sekali beli, akses selamanya (lifetime access)**:\n\n";
-
-            foreach ($eproducts as $ep) {
-                $priceStr = $ep->price == 0 ? 'GRATIS' : 'Rp ' . number_format($ep->price, 0, ',', '.');
-                $catName = $ep->category?->name ?? 'Digital Assets';
-
-                $responseChunks[] = "• **[{$ep->title}](/e-products/{$ep->slug})**\n";
-                $responseChunks[] = "  - 📂 Kategori: {$catName}\n";
-                $responseChunks[] = "  - 💵 Harga: **{$priceStr}**\n";
-                $responseChunks[] = "  - 📝 Deskripsi: " . substr(strip_tags($ep->description), 0, 120) . "...\n\n";
-
-                $card = json_encode([
-                    'type'     => 'eproduct',
-                    'title'    => $ep->title,
-                    'subtitle' => "Kategori: {$catName}",
-                    'badge'    => ['label' => $priceStr, 'color' => 'violet'],
-                    'detail'   => 'Akses Selamanya',
-                    'link'     => "/e-products/{$ep->slug}",
-                    'icon'     => 'package',
-                ]);
-                $responseChunks[] = "[CARD:{$card}]\n";
-            }
-        }
-        // ── INTENT 6: KURSUS ONLINE PELATIHAN DIGITAL ──
-        elseif (str_contains($q, 'kursus') || str_contains($q, 'course') || str_contains($q, 'kelas') || str_contains($q, 'pelatihan') || str_contains($q, 'belajar') || str_contains($q, 'materi kelas') || str_contains($q, 'sertifikat kelulusan')) {
-            $courses = Course::where('is_published', true)->with('category')->get();
-            $responseChunks[] = "### 🎓 Kelas Pelatihan Kursus Online Amania:\n\n";
-            $responseChunks[] = "Platform LMS terstruktur dengan video panduan materi, modul praktis, ujian evaluasi, dan **e-sertifikat resmi**:\n\n";
-
-            foreach ($courses as $c) {
-                $priceStr = $c->price == 0 ? 'GRATIS' : 'Rp ' . number_format($c->price, 0, ',', '.');
-                $catName = $c->category?->name ?? 'Teknologi';
-
-                $responseChunks[] = "• **[{$c->title}](/courses/{$c->slug})**\n";
-                $responseChunks[] = "  - 🎯 Level: " . ucfirst($c->level ?? 'Semua Level') . " | Kategori: {$catName}\n";
-                $responseChunks[] = "  - 💰 Biaya: **{$priceStr}**\n";
-                $responseChunks[] = "  - 📝 Ringkasan: " . substr(strip_tags($c->description), 0, 120) . "...\n\n";
-
-                $card = json_encode([
-                    'type'     => 'course',
-                    'title'    => $c->title,
-                    'subtitle' => "Level: " . ucfirst($c->level ?? 'Semua') . " | {$catName}",
-                    'badge'    => ['label' => $priceStr, 'color' => 'green'],
-                    'detail'   => 'Bersertifikat Resmi',
-                    'link'     => "/courses/{$c->slug}",
-                    'icon'     => 'course',
-                ]);
-                $responseChunks[] = "[CARD:{$card}]\n";
-            }
-        }
-        // ── INTENT 7: PANDUAN PENDAFTARAN & METODE PEMBAYARAN TERPADU ──
-        elseif (str_contains($q, 'cara daftar') || str_contains($q, 'cara bayar') || str_contains($q, 'qris') || str_contains($q, 'transfer') || str_contains($q, 'pembayaran')) {
-            $responseChunks[] = "### 💳 Panduan Transaksi & Pembayaran Platform Digital Terpadu:\n\n";
-            $responseChunks[] = "Platform Amania mengintegrasikan seluruh alur pembayaran digital untuk ketiga layanan:\n\n";
-            $responseChunks[] = "1. **Metode Pembayaran Tersedia**:\n";
-            $responseChunks[] = "   - **QRIS Dinamis / Manual**: Mendukung seluruh aplikasi e-wallet (GoPay, OVO, Dana, ShopeePay) serta Mobile Banking (BCA, Mandiri, BRI, BNI, dll).\n";
-            $responseChunks[] = "   - **Transfer Bank Manual**: Transfer rekening panitia dengan konfirmasi upload bukti transfer.\n\n";
-            $responseChunks[] = "2. **Alur Transaksi Per Layanan**:\n";
-            $responseChunks[] = "   - **Webinar**: Pilih acara -> Pilih tier (Free/Premium) -> Bayar -> Upload bukti -> Tiket & QR Code terbit dalam status `verified`.\n";
-            $responseChunks[] = "   - **E-Product**: Checkout modul -> Bayar via QRIS/Tripay -> File modul langsung terbuka di menu Unduhan saya.\n";
-            $responseChunks[] = "   - **Kursus Online**: Enroll kelas -> Selesaikan pembayaran -> Akses seluruh video lesson & modul langsung aktif.\n\n";
-            $responseChunks[] = "3. **Waktu Verifikasi**: Sistem otomatis memverifikasi pembayaran gateway instan. Untuk transfer manual, admin memverifikasi maksimal 1x24 jam kerja.\n";
-        }
-        // ── INTENT 8: FALLBACK JIKA PERTANYAAN KOMPLEKS ATAU TIDAK DIKENALI ──
-        elseif (strlen($q) > 60 || str_contains($q, 'kenapa') || str_contains($q, 'mengapa') || str_contains($q, 'bagaimana')) {
-            $responseChunks[] = "### 💬 Layanan Bantuan Customer Service\n\n";
-            $responseChunks[] = "Maaf, sistem asisten AI otomatis belum memiliki informasi yang cukup detail mengenai hal tersebut, atau pertanyaan Anda membutuhkan penanganan khusus dari pihak pengelola platform.\n\n";
-            $responseChunks[] = "Untuk mendapatkan bantuan secara langsung, silakan hubungi **Customer Service Amania**:\n";
-            $responseChunks[] = "- 📱 **WhatsApp Resmi**: [" . self::CS_PHONE . "](" . self::CS_WA_URL . ")\n";
-            $responseChunks[] = "- ⏰ **Jam Layanan**: 08.00 – 21.00 WIB\n";
-            $responseChunks[] = "- 🌐 **Pusat Bantuan**: [Halaman Support](/support)\n\n";
-
-            $csCard = json_encode([
-                'type'     => 'cs',
-                'title'    => 'Hubungi Customer Service Amania',
-                'subtitle' => 'Bantuan Langsung Tim Support',
-                'badge'    => ['label' => 'CS Online', 'color' => 'green'],
-                'detail'   => 'WhatsApp: ' . self::CS_PHONE,
-                'link'     => self::CS_WA_URL,
-                'icon'     => 'headset',
-            ]);
-            $responseChunks[] = "[CARD:{$csCard}]\n";
-        }
-        // ── DEFAULT: OVERVIEW LAYANAN DIGITAL TERPADU ──
-        else {
-            $responseChunks[] = "Halo! Saya **Amania Digital Assistant**, asisten AI cerdas berarsitektur **Hibrida RAG (Retrieval-Augmented Generation) + Integrasi Data Transaksional Dinamis** pada **Platform Layanan Digital Terpadu Amania**.\n\n";
-            $responseChunks[] = "Platform kami mengintegrasikan 3 layanan digital utama dalam satu akun:\n\n";
-            $responseChunks[] = "1. 📅 **[Webinar & Seminar Daring](/events)**: Jadwal seminar interaktif, sisa kuota kursi real-time, dan e-tiket bersertifikat.\n";
-            $responseChunks[] = "2. 📦 **[Modul E-Products Premium](/e-products)**: E-book panduan, source code template, dan modul digital berlisensi akses selamanya.\n";
-            $responseChunks[] = "3. 🎓 **[Kelas Pelatihan Kursus Online](/courses)**: Video materi kurikulum terstruktur, evaluasi ujian kuis, dan sertifikasi kelulusan resmi.\n\n";
-            $responseChunks[] = "💡 *Apa yang ingin Anda ketahui? Anda bisa menanyakan info webinar, rekomendasi kursus, katalog modul e-product, atau mengetikkan kode tiket (`TK-...`) / no. invoice (`INV-...`) untuk melacak status transaksi secara langsung.*\n";
-        }
-
-        return response()->stream(function () use ($responseChunks) {
+        return response()->stream(function () use ($logEnabled, $messageId, $reply, $user, $sessionId, $ip, $message, $label, $startedAt) {
             echo ":" . str_repeat(" ", 2048) . "\n\n";
-            if (ob_get_level() > 0) ob_flush();
-            flush();
-
-            foreach ($responseChunks as $chunk) {
-                echo "data: " . json_encode(['chunk' => $chunk]) . "\n\n";
-                if (ob_get_level() > 0) ob_flush();
-                flush();
-                usleep(20000);
+            if ($logEnabled) {
+                echo "data: " . json_encode(['message_id' => $messageId]) . "\n\n";
             }
-
+            echo "data: " . json_encode(['chunk' => $reply], JSON_INVALID_UTF8_SUBSTITUTE) . "\n\n";
             echo "data: [DONE]\n\n";
-            if (ob_get_level() > 0) ob_flush();
-            flush();
+            SseOutput::flush();
+
+            if ($logEnabled) {
+                $this->logChat([
+                    'uuid'            => $messageId,
+                    'user_id'         => $user?->id,
+                    'session_id'      => $sessionId,
+                    'message'         => $message,
+                    'response'        => $reply,
+                    'engine'          => 'blocked',
+                    'fallback_reason' => 'injection:' . $label,
+                    'latency_ms'      => (int) round((microtime(true) - $startedAt) * 1000),
+                    'rag_docs'        => 0,
+                    'has_transaction' => false,
+                    'ip_address'      => $ip,
+                ]);
+            }
         }, 200, [
             'Cache-Control'     => 'no-cache',
             'Content-Type'      => 'text/event-stream',
@@ -548,202 +112,438 @@ class EventAssistantController extends Controller
         ]);
     }
 
-    // ─────────────────────────────────────────────────────────
-    // JALUR 1: MULTI-DOMAIN KNOWLEDGE RAG CONTEXT
-    // ─────────────────────────────────────────────────────────
-    private function buildKnowledgeContext(): string
+    public function chat(Request $request)
     {
-        $ctx = "=== PROFIL PLATFORM LAYANAN DIGITAL TERPADU AMANIA ===\n";
-        $ctx .= "Amania adalah platform edukasi & ekosistem layanan digital terpadu yang menyatukan 3 pilar layanan:\n";
-        $ctx .= "1. Penyelenggaraan Webinar & Seminar Daring (Events)\n";
-        $ctx .= "2. Modul Komersial E-Products Premium (E-Books, Templates, Assets)\n";
-        $ctx .= "3. Kelas Pelatihan Kursus Online Bersertifikat (Courses & LMS)\n";
-        $ctx .= "Platform ini dilengkapi dengan gateway pembayaran multi-metode (QRIS Dinamis & Transfer Bank Manual) dan sistem akun tunggal terintegrasi.\n\n";
+        $startedAt = microtime(true);
 
-        // 1. Katalog Event
-        $events = Event::orderBy('start_time', 'asc')->get();
-        if ($events->isNotEmpty()) {
-            $ctx .= "=== PILAR 1: KATALOG WEBINAR & SEMINAR DARING ===\n";
-            foreach ($events as $event) {
-                $now = now();
-                $start = $event->start_time;
-                $registeredCount = Registration::where('event_id', $event->id)
-                    ->whereIn('status', ['verified', 'pending'])
-                    ->count();
-                $quotaRemaining = max(0, ($event->quota ?? 999) - $registeredCount);
+        // KILL SWITCH: admin dapat menonaktifkan chatbot secara menyeluruh (AI Assistant > Pengaturan).
+        // Dicek paling awal & di sisi server, jadi tetap berlaku walau widget di browser belum ter-refresh.
+        if (!$this->settings->all()['enabled']) {
+            return response()->json([
+                'success' => false,
+                'code'    => 'assistant_disabled',
+                'message' => 'Asisten AI sedang dinonaktifkan.',
+            ], 503);
+        }
 
-                $status = ($start && $start->gt($now)) ? 'Akan Datang' : 'Sedang/Selesai';
-                $ctx .= "- Judul: {$event->title}\n";
-                $ctx .= "  Slug/Link: /events/{$event->slug}\n";
-                $ctx .= "  Status: {$status}\n";
-                $ctx .= "  Waktu: " . ($start ? $start->format('d M Y, H:i') . ' WIB' : 'TBA') . "\n";
-                $ctx .= "  Venue: " . ($event->venue ?: 'Online via Zoom/Meet') . "\n";
-                $ctx .= "  Harga Tiket: " . ($event->basic_price == 0 ? 'GRATIS' : 'Rp ' . number_format($event->basic_price, 0, ',', '.')) . " (Premium: Rp " . number_format($event->premium_price ?? 0, 0, ',', '.') . ")\n";
-                $ctx .= "  Sisa Kuota Kursi Realtime: {$quotaRemaining} slot (dari total {$event->quota})\n";
-                if ($event->description) {
-                    $ctx .= "  Deskripsi: " . substr(strip_tags($event->description), 0, 200) . "...\n";
+        $request->validate([
+            'message'           => 'required|string|max:2000',
+            'session_id'        => 'nullable|string|max:100',
+            'history'           => 'nullable|array|max:10',
+            'history.*.role'    => 'nullable|string|in:user,model,assistant',
+            'history.*.content' => 'nullable|string|max:2000',
+        ]);
+
+        $message = trim($request->input('message'));
+
+        // 1. Resolve User jika request membawa Bearer Token (dengan Token Expiry Check)
+        $user = $this->resolveUser($request);
+
+        // Mode khusus member: tamu (belum login) tidak boleh memakai chatbot.
+        if (!$user && !$this->settings->all()['allow_guests']) {
+            return response()->json([
+                'success' => false,
+                'code'    => 'login_required',
+                'message' => 'Silakan login untuk menggunakan asisten AI.',
+            ], 401);
+        }
+
+        // Penjaga prompt injection: pesan DAN riwayat kiriman klien diperiksa SEBELUM LLM dipanggil.
+        // Riwayat dianggap tidak tepercaya (klien bisa memalsukan giliran "model"), jadi yang dipakai selanjutnya
+        // adalah riwayat yang sudah dibersihkan.
+        $inspection = $this->guard->inspectHistory((array) $request->input('history', []));
+        $history = $inspection['history'];
+        $injection = $this->guard->detectInjection($message) ?? $inspection['blocked'];
+        if ($injection) {
+            return $this->blockedResponse($request, $message, $user, $injection, $startedAt);
+        }
+
+        // ROUTING TIGA TINGKAT (prinsip "keraguan naik ke LLM"):
+        //   A = dijawab tanpa LLM (data langsung dari DB + templat) · B = LLM konteks kecil · C = LLM konteks penuh.
+        // Kegagalan router TIDAK boleh mengganggu chat: jatuh ke tingkat C (perilaku semula).
+        try {
+            $decision = $this->router->route($message, $user, $history);
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('EventAssistant: router gagal, memakai tingkat C: ' . $e->getMessage());
+            $decision = RouteDecision::full('router_error');
+        }
+
+        if ($decision->tier === RouteDecision::TIER_A) {
+            $ruleError = false;
+            try {
+                $chunks = $this->responder->respond($decision, $message, $user);
+            } catch (\Throwable $e) {
+                // Database gagal saat menyusun jawaban: jawab jujur ("tidak dapat memeriksa"), jangan mengarang. LLM pun tak punya datanya.
+                \Illuminate\Support\Facades\Log::error('EventAssistant: jawaban tingkat A gagal (DB): ' . $e->getMessage());
+                $chunks = $this->local->unavailable('data yang Anda minta');
+                $ruleError = true;
+            }
+
+            if ($chunks !== null) {
+                return $this->streamStatic($request, $message, $user, $chunks, $decision, $startedAt, $ruleError ? 'rule_db_error' : null);
+            }
+            // Responder ragu / tidak punya jawaban pasti → naik tingkat.
+            $decision = $decision->escalated('responder_declined');
+        }
+
+        // Kegagalan pengambilan data (mis. DB timeout) TIDAK boleh diperlakukan sebagai "datanya kosong": itu membuat
+        // bot menyatakan tiket/invoice yang sah "tidak ditemukan". Kegagalan dicatat sebagai status gangguan ($degraded)
+        // dan disampaikan jujur kepada pengguna, baik di jalur Gemini maupun fallback.
+        $degraded = ['lookup' => false, 'catalog' => false];
+        $queriedData = ['ticket' => null, 'course_enrollment' => null, 'eproduct_purchase' => null];
+        $transactionalContext = '';
+        $ragContext = '';
+
+        $compact = $decision->tier === RouteDecision::TIER_B;
+        // Tingkat B non-tiket: konteks transaksi memang tidak dibutuhkan (hemat token & query).
+        $needTx = !$compact || $decision->domain === 'ticket';
+
+        if ($needTx) try {
+            // 2. Ekstraksi Entitas Transaksional Dinamis (Ticket Code / Invoice Reference)
+            // SECURITY: Pass $user agar query divalidasi kepemilikannya
+            $queriedData = $this->transactions->extract($message, $user);
+            $transactionalContext = $this->transactions->buildContext($user, $queriedData);
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('EventAssistant: data transaksi gagal diambil: ' . $e->getMessage());
+            $degraded['lookup'] = true;
+            $queriedData = ['ticket' => null, 'course_enrollment' => null, 'eproduct_purchase' => null];
+            $transactionalContext = '';
+        }
+
+        try {
+            // 3. Konteks Multi-Domain Knowledge RAG
+            //    Query retrieval = pesan sekarang + 2 pesan user terakhir (agar pertanyaan lanjutan tetap relevan)
+            $recentUserTurns = collect($history)
+                ->where('role', 'user')->pluck('content')->take(-2)->implode(' ');
+            $ragQuery = $message . ' ' . $recentUserTurns;
+            $ragContext = $compact
+                ? $this->knowledge->domainContext((string) $decision->domain, $ragQuery)
+                : $this->knowledge->buildContext($ragQuery);
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('EventAssistant: katalog gagal diambil: ' . $e->getMessage());
+            $degraded['catalog'] = true;
+            $ragContext = '';
+        }
+
+        // 4. Konfigurasi Google Gemini (cukup via config/services.php, tanpa parsing .env manual)
+        $geminiApiKey = config('services.gemini.api_key');
+        $model = $this->gemini->resolveModel();
+
+        $payload = null;
+        if ($geminiApiKey) {
+            $payload = $this->gemini->buildPayload(
+                $compact
+                    ? $this->prompts->buildCompact($ragContext, $transactionalContext, $user, $degraded)
+                    : $this->prompts->build($ragContext, $transactionalContext, $user, $queriedData, $degraded),
+                $history,
+                $message,
+                $model
+            );
+        }
+
+        // 5. Streaming SSE: Gemini sebagai engine utama, Local Hybrid RAG sebagai fallback
+        //    (fallback juga aktif jika Gemini error / tidak menghasilkan teks sama sekali).
+        $ragDocs = $this->knowledge->lastRagDocs;
+        $sessionId = $request->input('session_id');
+        $ip = $request->ip();
+        $messageId = (string) \Illuminate\Support\Str::uuid(); // ID publik jawaban ini (untuk tombol 👍/👎)
+        $logEnabled = (bool) $this->settings->all()['log_conversations'];
+
+        return response()->stream(function () use ($payload, $geminiApiKey, $model, $message, $user, $queriedData, $startedAt, $ragDocs, $sessionId, $ip, $messageId, $logEnabled, $degraded, $decision) {
+            @set_time_limit(90);
+            // Lanjutkan skrip walau browser memutus koneksi (tombol Stop / tab ditutup) agar log tetap tercatat;
+            // pemanggilan Gemini sendiri dihentikan lewat connection_aborted() di callGeminiStream().
+            ignore_user_abort(true);
+            $debug = (bool) config('app.debug');
+
+            echo ":" . str_repeat(" ", 2048) . "\n\n";
+            // Tanpa log, feedback tidak punya tempat disimpan: jangan kirim message_id (tombol 👍/👎 tidak tampil).
+            if ($logEnabled) {
+                echo "data: " . json_encode(['message_id' => $messageId]) . "\n\n";
+            }
+            SseOutput::flush();
+
+            $fullResponse = '';
+            $firstTokenMs = null;
+            $leaked = false;                       // true jika kode canary prompt sistem muncul di jawaban
+            $canary = $this->guard->canary();
+            $emit = function (string $text) use (&$fullResponse, &$firstTokenMs, &$leaked, $canary, $startedAt) {
+                if ($leaked) {
+                    return;
                 }
-                $ctx .= "\n";
+                $firstTokenMs ??= (int) round((microtime(true) - $startedAt) * 1000);
+                $fullResponse .= $text;
+
+                // Canary muncul = model membocorkan prompt sistem: potong jawaban, jangan kirim potongan ini.
+                if (str_contains($fullResponse, $canary)) {
+                    $leaked = true;
+                    $fullResponse = str_replace($canary, '[REDACTED]', $fullResponse);
+                    echo "data: " . json_encode(['chunk' => "\n\n⚠️ Respons dihentikan demi keamanan."]) . "\n\n";
+                    SseOutput::flush();
+                    return;
+                }
+
+                // JSON_INVALID_UTF8_SUBSTITUTE: teks yang terpotong di tengah karakter UTF-8 tidak boleh membuat json_encode gagal
+                // (hasilnya `data: ` kosong dan potongan jawaban hilang diam-diam).
+                echo "data: " . json_encode(['chunk' => $text], JSON_INVALID_UTF8_SUBSTITUTE) . "\n\n";
+                SseOutput::flush();
+            };
+
+            $emitted = false;
+            $truncated = false; // true jika LLM selesai tetapi jawabannya terlalu pendek untuk bermakna
+            $aborted = false; // true jika klien memutus koneksi di tengah jawaban
+            $result = null;
+            $meta = ['gemini_key_present' => !empty($geminiApiKey), 'model' => $model];
+
+            if ($payload) {
+                $shouldStop = function () use (&$leaked) { return $leaked; };
+                $result = $this->gemini->stream($payload, $model, $geminiApiKey, $emit, $shouldStop);
+
+                // Auto-retry jika model tidak ditemukan / deprecated (HTTP 404)
+                if ($result['http_code'] === 404 && !$result['emitted'] && $model !== GeminiClient::DEFAULT_MODEL) {
+                    // Jangan diam-diam: model pilihan admin tidak tersedia (mis. dipensiunkan Google). Catat agar bisa diperbaiki.
+                    \Illuminate\Support\Facades\Log::warning("Model Gemini '{$model}' tidak ditemukan (404); memakai model default " . GeminiClient::DEFAULT_MODEL . '. Pilih model lain di AI Assistant > Pengaturan.');
+                    $model = GeminiClient::DEFAULT_MODEL;
+                    $result = $this->gemini->stream($payload, $model, $geminiApiKey, $emit, $shouldStop);
+                }
+
+                $emitted = $result['emitted'];
+                $aborted = $result['aborted'];
+                $truncated = $emitted && !$aborted && !$leaked
+                    && mb_strlen(trim($fullResponse)) < self::MIN_ANSWER_CHARS;
+                if ($truncated) {
+                    \Illuminate\Support\Facades\Log::warning("Jawaban Gemini terpotong (" . mb_strlen(trim($fullResponse)) . " karakter, finish: {$result['finish_reason']}, token keluar: " . ($result['tokens_out'] ?? '-') . '); dilanjutkan mesin lokal.');
+                }
+                $meta = array_merge($meta, [
+                    'model'            => $model,
+                    'gemini_http_code' => $result['http_code'],
+                    'curl_err'         => $result['curl_err'],
+                    'finish_reason'    => $result['finish_reason'],
+                ]);
+
+                if (!$emitted && !$aborted) {
+                    \Illuminate\Support\Facades\Log::warning(
+                        "Gemini tidak menghasilkan teks (HTTP {$result['http_code']}, model: {$model}, finish: {$result['finish_reason']}, curl: {$result['curl_err']}). Body: "
+                        . substr($result['error_body'], 0, 500)
+                    );
+                }
             }
-        }
 
-        // 2. Katalog E-Products
-        $eproducts = EProduct::where('is_published', true)->with('category')->get();
-        if ($eproducts->isNotEmpty()) {
-            $ctx .= "=== PILAR 2: KATALOG MODUL E-PRODUCTS PREMIUM ===\n";
-            foreach ($eproducts as $ep) {
-                $price = $ep->price == 0 ? 'GRATIS' : 'Rp ' . number_format($ep->price, 0, ',', '.');
-                $cat = $ep->category?->name ?? 'Modul Digital';
-                $ctx .= "- Produk: {$ep->title} (Kategori: {$cat})\n";
-                $ctx .= "  Link: /e-products/{$ep->slug}\n";
-                $ctx .= "  Harga: {$price}\n";
-                $ctx .= "  Deskripsi: " . substr(strip_tags($ep->description), 0, 150) . "...\n";
+            if ($debug) {
+                echo ": debug_status=" . json_encode($meta + ['engine' => $emitted ? 'gemini' : 'fallback', 'route' => $decision->tier, 'intent' => $decision->intent, 'confidence' => $decision->confidence]) . "\n\n";
+                SseOutput::flush();
             }
-            $ctx .= "\n";
-        }
 
-        // 3. Katalog Kursus Online
-        $courses = Course::where('is_published', true)->with('category')->get();
-        if ($courses->isNotEmpty()) {
-            $ctx .= "=== PILAR 3: KATALOG KURSUS ONLINE PELATIHAN ===\n";
-            foreach ($courses as $c) {
-                $price = $c->price == 0 ? 'GRATIS' : 'Rp ' . number_format($c->price, 0, ',', '.');
-                $cat = $c->category?->name ?? 'Pelatihan';
-                $ctx .= "- Kursus: {$c->title} (Level: " . ucfirst($c->level ?? 'Semua') . " | {$cat})\n";
-                $ctx .= "  Link: /courses/{$c->slug}\n";
-                $ctx .= "  Biaya: {$price} (Termasuk E-Sertifikat Resmi)\n";
-                $ctx .= "  Ringkasan: " . substr(strip_tags($c->description), 0, 150) . "...\n";
+            // Fallback ke Local Hybrid RAG Engine (zero-downtime, data realtime dari database)
+            if ((!$emitted || $truncated) && !$aborted) {
+                if ($truncated) {
+                    $emit("\n\n"); // pisahkan potongan pendek dari jawaban lengkap
+                }
+                try {
+                    $chunks = $this->local->respond($message, $user, $queriedData, $degraded);
+                } catch (\Throwable $e) {
+                    // Mesin fallback pun bisa gagal (mis. DB mati): tetap jawab jujur, jangan putus di tengah stream.
+                    \Illuminate\Support\Facades\Log::error('Mesin fallback lokal gagal: ' . $e->getMessage());
+                    $chunks = $this->local->unavailable('permintaan Anda');
+                }
+                foreach ($chunks as $chunk) {
+                    $emit($chunk);
+                    if (connection_aborted()) {
+                        $aborted = true;
+                        break;
+                    }
+                    usleep(20000);
+                }
             }
-            $ctx .= "\n";
-        }
 
-        // 4. Prosedur Customer Service & Fallback
-        $ctx .= "=== KEBIJAKAN LAYANAN & CUSTOMER SERVICE RESMI ===\n";
-        $ctx .= "- Kontak WhatsApp Customer Service: " . self::CS_PHONE . " (Tautan: " . self::CS_WA_URL . ")\n";
-        $ctx .= "- Jam Operasional Bantuan: Senin - Minggu (08.00 - 21.00 WIB)\n";
-        $ctx .= "- Alur Pembayaran: Mendukung QRIS (OVO, GoPay, Dana, M-Banking) dan Transfer Bank Manual.\n";
-        $ctx .= "- Verifikasi Pembayaran: Verifikasi otomatis untuk gateway Tripay, dan maksimal 1x24 jam untuk transfer manual.\n";
-        $ctx .= "- Refund: Diperbolehkan untuk Webinar maksimal H-3. Pengajuan kasus sengketa transaksi khusus diarahkan langsung ke Customer Service.\n";
-        $ctx .= "- ATURAN FALLBACK CS: Jika pertanyaan pengguna terlalu kompleks, mengenai sengketa uang, keluhan akun sensitif, atau tidak ada dalam data di atas, chatbot WAJIB menyarankan pengguna menghubungi Customer Service Amania via WhatsApp.\n\n";
+            echo "data: [DONE]\n\n";
+            SseOutput::flush();
 
-        return $ctx;
+            // Catat setelah stream selesai (tidak menunda user). Gagal log TIDAK boleh mengganggu chat.
+            $fallbackReason = $truncated ? 'truncated_response' : null;
+            if (!$emitted && !$aborted) {
+                $fallbackReason = !$geminiApiKey ? 'no_api_key'
+                    : (($result['curl_err'] ?? '') !== '' ? 'curl_error'
+                    : (($result['http_code'] ?? 0) !== 200 ? 'http_' . ($result['http_code'] ?? 0) : 'empty_response'));
+            }
+            if ($logEnabled) $this->logChat([
+                'uuid'            => $messageId,
+                'user_id'         => $user?->id,
+                'session_id'      => $sessionId,
+                'message'         => $message,
+                'response'        => mb_substr($fullResponse, 0, 8000),
+                'engine'          => (($emitted && !$truncated) || ($aborted && $payload)) ? 'gemini' : 'fallback',
+                'model'           => $payload ? $model : null,
+                'http_code'       => $result['http_code'] ?? null,
+                'finish_reason'   => $leaked ? 'prompt_leak' : ($aborted ? 'client_aborted' : (($result['finish_reason'] ?? '') ?: null)),
+                'fallback_reason' => $leaked ? 'prompt_leak' : $fallbackReason,
+                'latency_ms'      => (int) round((microtime(true) - $startedAt) * 1000),
+                'first_token_ms'  => $firstTokenMs,
+                'rag_docs'        => $ragDocs,
+                'has_transaction' => !empty(array_filter($queriedData)),
+                'ip_address'      => $ip,
+                'route'           => $decision->tier,
+                'intent'          => $decision->intent,
+                'confidence'      => $decision->confidence,
+                'tokens_in'       => $result['tokens_in'] ?? null,
+                'tokens_out'      => $result['tokens_out'] ?? null,
+            ]);
+        }, 200, [
+            'Cache-Control'     => 'no-cache',
+            'Content-Type'      => 'text/event-stream',
+            'X-Accel-Buffering' => 'no',
+            'Connection'        => 'keep-alive',
+        ]);
     }
 
-    // ─────────────────────────────────────────────────────────
-    // JALUR 2: MULTI-DOMAIN DYNAMIC TRANSACTIONAL CONTEXT
-    // ─────────────────────────────────────────────────────────
-    private function buildTransactionalContext($user, array $queriedData): string
+    /**
+     * Tingkat A: kirim jawaban yang sudah jadi (tanpa LLM) lewat format SSE yang sama dengan jalur LLM,
+     * sehingga widget tidak perlu tahu bedanya. Dicatat sebagai engine 'rule' (tanpa token LLM).
+     */
+    private function streamStatic(Request $request, string $message, $user, array $chunks, RouteDecision $decision, float $startedAt, ?string $note = null)
     {
-        $ctx = '';
+        $logEnabled = (bool) $this->settings->all()['log_conversations'];
+        $messageId = (string) \Illuminate\Support\Str::uuid();
+        $sessionId = $request->input('session_id');
+        $ip = $request->ip();
 
-        // 1. Data Hasil Query Spesifik (Tiket atau Invoice)
-        if (!empty($queriedData['ticket'])) {
-            $reg = $queriedData['ticket'];
-            $ev = $reg->event;
-            $ctx .= "=== DATA TRANSAKSI TIKET SPESIFIK (HASIL QUERY USER) ===\n";
-            $ctx .= "Kode Tiket: {$reg->ticket_code}\n";
-            $ctx .= "Peserta: {$reg->name} ({$reg->email})\n";
-            $ctx .= "Acara: " . ($ev ? $ev->title : 'Webinar') . "\n";
-            $ctx .= "Status Tiket: {$reg->status}\n";
-            $ctx .= "Tier: " . strtoupper($reg->tier ?? 'free') . "\n";
-            if ($reg->rejection_reason) {
-                $ctx .= "Alasan Penolakan: {$reg->rejection_reason}\n";
+        return response()->stream(function () use ($chunks, $decision, $message, $user, $startedAt, $note, $logEnabled, $messageId, $sessionId, $ip) {
+            @set_time_limit(60);
+            ignore_user_abort(true);
+
+            echo ":" . str_repeat(" ", 2048) . "\n\n";
+            if ($logEnabled) {
+                echo "data: " . json_encode(['message_id' => $messageId]) . "\n\n";
             }
-            $ctx .= "\n";
-        }
+            SseOutput::flush();
 
-        if (!empty($queriedData['course_enrollment'])) {
-            $enr = $queriedData['course_enrollment'];
-            $crs = $enr->course;
-            $ctx .= "=== DATA TRANSAKSI KURSUS SPESIFIK (HASIL QUERY USER) ===\n";
-            $ctx .= "No. Invoice: {$enr->reference}\n";
-            $ctx .= "Kursus: " . ($crs ? $crs->title : 'N/A') . "\n";
-            $ctx .= "Total: Rp " . number_format($enr->amount, 0, ',', '.') . "\n";
-            $ctx .= "Status: {$enr->status}\n\n";
-        }
-
-        if (!empty($queriedData['eproduct_purchase'])) {
-            $pur = $queriedData['eproduct_purchase'];
-            $itemsStr = $pur->items->map(fn($it) => $it->eProduct?->title ?? 'Modul')->implode(', ');
-            $ctx .= "=== DATA TRANSAKSI E-PRODUCT SPESIFIK (HASIL QUERY USER) ===\n";
-            $ctx .= "No. Invoice: {$pur->reference}\n";
-            $ctx .= "Produk: {$itemsStr}\n";
-            $ctx .= "Total: Rp " . number_format($pur->amount, 0, ',', '.') . "\n";
-            $ctx .= "Status: {$pur->status}\n\n";
-        }
-
-        // 2. Data Transaksional Pengguna Aktif (User Login)
-        if ($user) {
-            $ctx .= "=== DATA TRANSAKSIONAL MULTI-LAYANAN USER AKTIF ===\n";
-            $ctx .= "User: {$user->name} | Email: {$user->email}\n";
-
-            // Tiket Event
-            $regs = Registration::where('user_id', $user->id)->with('event')->get();
-            if ($regs->isNotEmpty()) {
-                $ctx .= "Daftar Tiket Webinar User:\n";
-                foreach ($regs as $r) {
-                    $evTitle = $r->event ? $r->event->title : 'Webinar';
-                    $ctx .= "- Tiket: {$r->ticket_code} | Acara: {$evTitle} | Status: {$r->status} | Tier: {$r->tier}\n";
+            $full = '';
+            $firstTokenMs = null;
+            foreach ($chunks as $chunk) {
+                $firstTokenMs ??= (int) round((microtime(true) - $startedAt) * 1000);
+                $full .= $chunk;
+                echo "data: " . json_encode(['chunk' => $chunk], JSON_INVALID_UTF8_SUBSTITUTE) . "\n\n";
+                SseOutput::flush();
+                if (connection_aborted()) {
+                    break;
                 }
+                usleep(15000); // ritme mengetik ringan agar terasa natural, bukan muncul sekaligus
             }
 
-            // Kursus
-            $enrollments = CourseEnrollment::where('user_id', $user->id)->with('course')->get();
-            if ($enrollments->isNotEmpty()) {
-                $ctx .= "Daftar Enrollment Kursus User:\n";
-                foreach ($enrollments as $e) {
-                    $crTitle = $e->course ? $e->course->title : 'Kursus';
-                    $ctx .= "- Ref: {$e->reference} | Kursus: {$crTitle} | Status: {$e->status}\n";
-                }
-            }
+            echo "data: [DONE]\n\n";
+            SseOutput::flush();
 
-            // E-Product
-            $purchases = EProductPurchase::where('user_id', $user->id)->with('items.eProduct')->get();
-            if ($purchases->isNotEmpty()) {
-                $ctx .= "Daftar Pembelian E-Product User:\n";
-                foreach ($purchases as $p) {
-                    $itemsStr = $p->items->map(fn($it) => $it->eProduct?->title ?? 'Modul')->implode(', ');
-                    $ctx .= "- Invoice: {$p->reference} | Produk: {$itemsStr} | Status: {$p->status}\n";
-                }
+            if ($logEnabled) {
+                $this->logChat([
+                    'uuid'            => $messageId,
+                    'user_id'         => $user?->id,
+                    'session_id'      => $sessionId,
+                    'message'         => $message,
+                    'response'        => mb_substr($full, 0, 8000),
+                    'engine'          => 'rule',
+                    'fallback_reason' => $note,
+                    'latency_ms'      => (int) round((microtime(true) - $startedAt) * 1000),
+                    'first_token_ms'  => $firstTokenMs,
+                    'rag_docs'        => 0,
+                    'has_transaction' => in_array($decision->intent, ['ticket_lookup', 'my_transactions'], true) && (bool) $user,
+                    'ip_address'      => $ip,
+                    'route'           => $decision->tier,
+                    'intent'          => $decision->intent,
+                    'confidence'      => $decision->confidence,
+                    'tokens_in'       => 0,
+                    'tokens_out'      => 0,
+                ]);
             }
-            $ctx .= "\n";
-        }
-
-        return $ctx;
+        }, 200, [
+            'Cache-Control'     => 'no-cache',
+            'Content-Type'      => 'text/event-stream',
+            'X-Accel-Buffering' => 'no',
+            'Connection'        => 'keep-alive',
+        ]);
     }
 
-    // ─────────────────────────────────────────────────────────
-    // SYSTEM PROMPT BUILDER (HYBRID RAG + CS ESCALATION)
-    // ─────────────────────────────────────────────────────────
-    private function buildSystemPrompt(string $ragContext, string $transactionalContext, $user, array $queriedData): string
+    /**
+     * Konfigurasi PUBLIK untuk widget chatbot di frontend (tidak berisi data sensitif).
+     */
+    public function publicConfig()
     {
-        $prompt = "Anda adalah **Amania Unified Digital Assistant**, chatbot AI layanan informasi cerdas yang dibangun di atas arsitektur **Hibrida Retrieval-Augmented Generation (Hybrid RAG) dengan Integrasi Data Transaksional Dinamis pada Platform Layanan Digital Terpadu Amania**.\n\n";
+        $s = $this->settings->all();
 
-        $prompt .= "**RUANG LINGKUP PENGETAHUAN & LAYANAN TERPADU:**\n";
-        $prompt .= "Anda melayani 3 pilar layanan digital terpadu:\n";
-        $prompt .= "1. Penyelenggaraan Webinar & Seminar Daring (info jadwal, venue, kuota sisa live, pendaftaran, dan e-tiket)\n";
-        $prompt .= "2. Modul Komersial E-Products Premium (katalog ebook, template, modul digital, lisensi akses seumur hidup)\n";
-        $prompt .= "3. Kelas Pelatihan Kursus Online (silabus kursus, kurikulum LMS, instruktur, dan sertifikat kelulusan)\n";
-        $prompt .= "4. Data Transaksional Terpadu Real-Time (pelacakan tiket pendaftaran, invoice e-product, dan status enrollment kursus)\n\n";
+        return response()->json([
+            'success' => true,
+            'data'    => [
+                'enabled'         => (bool) $s['enabled'],
+                'allow_guests'    => (bool) $s['allow_guests'],
+                'bot_name'        => (string) $s['bot_name'],
+                'welcome_message' => (string) $s['welcome_message'],
+                'quick_chips'     => array_values((array) $s['quick_chips']),
+                // Tautan WhatsApp CS (info publik): dipakai kartu CS di widget agar selalu mengikuti nomor di Pengaturan.
+                'cs_whatsapp_url' => $this->settings->csWaUrl(),
+            ],
+        ])->header('Cache-Control', 'no-store');
+    }
 
-        $prompt .= "**ATURAN KRUSIAL PENANGANAN PERTANYAAN KOMPLEKS & FALLBACK KE CUSTOMER SERVICE:**\n";
-        $prompt .= "- Apabila pengguna menanyakan hal yang lebih kompleks, di luar data platform Amania, sengketa transaksi/refund khusus, kendala teknis akun mendalam, atau hal yang tidak dapat dijawab secara pasti oleh sistem AI:\n";
-        $prompt .= "  -> **JANGAN MENGARANG ATAU BERHALUSINASI!**\n";
-        $prompt .= "  -> Berikan jawaban fallback yang ramah dan jujur bahwa pertanyaan tersebut membutuhkan penanganan langsung oleh tim manusia / Customer Service Amania.\n";
-        $prompt .= "  -> Sertakan informasi kontak Customer Service WhatsApp resmi: [" . self::CS_PHONE . "](" . self::CS_WA_URL . ") dan link [Pusat Bantuan](/support).\n";
-        $prompt .= "  -> Di akhir jawaban fallback, sertakan Rich Card format khusus Customer Service: [CARD:{\"type\":\"cs\",\"title\":\"Customer Service Amania\",\"subtitle\":\"Bantuan langsung oleh Tim Support\",\"badge\":{\"label\":\"CS Online\",\"color\":\"green\"},\"detail\":\"WhatsApp: " . self::CS_PHONE . "\",\"link\":\"" . self::CS_WA_URL . "\",\"icon\":\"headset\"}]\n\n";
+    /**
+     * Simpan feedback 👍/👎 untuk satu jawaban chatbot.
+     * message_id adalah UUID acak (tidak bisa ditebak) yang dikirim server di awal stream.
+     */
+    public function feedback(Request $request)
+    {
+        $data = $request->validate([
+            'message_id' => 'required|uuid',
+            'rating'     => 'required|in:up,down',
+            'comment'    => 'nullable|string|max:500',
+        ]);
 
-        $prompt .= "**FORMAT RESPON:**\n";
-        $prompt .= "- Bahasa Indonesia ramah, profesional, ringkas, dan jelas.\n";
-        $prompt .= "- Gunakan Markdown untuk struktur teks.\n";
-        $prompt .= "- Gunakan format link internal seperti [Katalog Webinar](/events), [Katalog Kursus](/courses), [E-Products](/e-products).\n\n";
-
-        $prompt .= "## BASIS PENGETAHUAN MULTI-DOMAIN (Knowledge RAG):\n" . $ragContext . "\n\n";
-
-        if ($transactionalContext) {
-            $prompt .= "## DATA TRANSAKSIONAL DINAMIS TERINTEGRASI:\n" . $transactionalContext . "\n\n";
+        // Cek keberadaan baris secara terpisah: update() mengembalikan jumlah baris yang BERUBAH, sehingga
+        // rating yang sama dikirim dua kali (klik ganda / retry) bernilai 0 dan salah dianggap "tidak ditemukan".
+        $log = \App\Models\AiChatLog::where('uuid', $data['message_id'])->first();
+        if (!$log) {
+            return response()->json(['success' => false], 404);
         }
 
-        return $prompt;
+        $log->update([
+            'feedback'         => $data['rating'] === 'up' ? 1 : -1,
+            'feedback_comment' => $data['comment'] ?? null,
+        ]);
+
+        return response()->json(['success' => true]);
+    }
+
+    private function logChat(array $data): void
+    {
+        try {
+            \App\Models\AiChatLog::create($data);
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('AI chat log gagal disimpan: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Resolve user dari Bearer token (opsional), lengkap dengan pengecekan kedaluwarsa.
+     */
+    private function resolveUser(Request $request)
+    {
+        $authHeader = $request->header('Authorization');
+        if (!$authHeader || !str_starts_with($authHeader, 'Bearer ')) {
+            return null;
+        }
+
+        $tokenModel = PersonalAccessToken::findToken(substr($authHeader, 7));
+        if (!$tokenModel) {
+            return null;
+        }
+
+        // SECURITY: Validasi masa berlaku token (Token Expiry Check)
+        if ($tokenModel->expires_at && $tokenModel->expires_at->isPast()) {
+            return null;
+        }
+
+        $expirationMinutes = config('sanctum.expiration');
+        if ($expirationMinutes && $tokenModel->created_at->lte(now()->subMinutes($expirationMinutes))) {
+            return null;
+        }
+
+        return $tokenModel->tokenable;
     }
 }

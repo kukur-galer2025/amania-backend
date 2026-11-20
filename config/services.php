@@ -46,6 +46,8 @@ return [
     'gemini' => [
         'api_key' => env('GEMINI_API_KEY'),
         'model' => env('GEMINI_MODEL', 'gemini-2.5-flash'),
+        // Verifikasi SSL ke Google. Matikan (false) HANYA di .env lokal jika muncul cURL error 60.
+        'verify_ssl' => env('GEMINI_VERIFY_SSL', true),
     ],
 
 ];

@@ -92,7 +92,15 @@ Route::post('/ai/course-advisor', [CourseController::class, 'askCourseAdvisor'])
 
 // 🤖 AI EVENT ASSISTANT (Hybrid RAG + Transactional Data) 🤖
 // Bisa diakses tanpa login (public) tapi fitur cek tiket user hanya aktif jika auth tersedia
-Route::post('/ai/event-assistant', [\App\Http\Controllers\Api\EventAssistantController::class, 'chat']);
+// Throttle 'ai-chat': batas request/menit per IP, bisa diatur admin (lihat AppServiceProvider)
+Route::post('/ai/event-assistant', [\App\Http\Controllers\Api\EventAssistantController::class, 'chat'])
+    ->middleware('throttle:ai-chat');
+// Konfigurasi publik chatbot (aktif/nonaktif, nama bot, sapaan) — dibaca widget di frontend
+Route::get('/ai/config', [\App\Http\Controllers\Api\EventAssistantController::class, 'publicConfig'])
+    ->middleware('throttle:60,1');
+// Feedback 👍/👎 per jawaban chatbot (dikaitkan ke log lewat message_id acak)
+Route::post('/ai/event-assistant/feedback', [\App\Http\Controllers\Api\EventAssistantController::class, 'feedback'])
+    ->middleware('throttle:30,1');
 
 
 // Download file lesson & certificate — diluar auth:sanctum karena browser <a target="_blank"> tidak kirim Authorization header
@@ -287,6 +295,19 @@ Route::middleware(['auth:sanctum', 'role:superadmin|creator'])->prefix('admin')-
 // SECTION 3B: RUTE EKSKLUSIF SUPERADMIN (EVENTS, REPORTS, DLL)
 // =========================================================================
 Route::middleware(['auth:sanctum', 'role:superadmin'])->prefix('admin')->group(function () {
+
+    // AI ASSISTANT: basis pengetahuan & statistik chatbot
+    Route::get('/ai/knowledge', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'knowledgeIndex']);
+    Route::post('/ai/knowledge', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'knowledgeStore']);
+    Route::put('/ai/knowledge/{id}', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'knowledgeUpdate']);
+    Route::delete('/ai/knowledge/{id}', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'knowledgeDestroy']);
+    Route::get('/ai/stats', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'stats']);
+    Route::post('/ai/embeddings/reindex', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'reindexEmbeddings'])
+        ->middleware('throttle:6,1'); // memakai kuota embedding Gemini
+    Route::get('/ai/settings', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'settings']);
+    Route::put('/ai/settings', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'updateSettings']);
+    Route::post('/ai/settings/test-model', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'testModel'])
+        ->middleware('throttle:10,1'); // tiap tes memakai kuota Gemini
 
     Route::get('/events', [AdminEvent::class, 'index']);
     Route::get('/events/{id}', [AdminEvent::class, 'show']);

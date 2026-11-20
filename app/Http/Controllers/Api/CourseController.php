@@ -753,7 +753,8 @@ class CourseController extends Controller
             'contents' => $contents
         ];
 
-        $model = config('services.gemini.model') ?? env('GEMINI_MODEL', 'gemini-1.5-flash');
+        $model = config('services.gemini.model') ?? env('GEMINI_MODEL', 'gemini-2.5-flash');
+        if (empty($model) || in_array($model, ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash'])) { $model = 'gemini-2.5-flash'; }
         $url = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':streamGenerateContent?alt=sse&key=' . $geminiApiKey;
 
         return response()->stream(function () use ($url, $payload) {
