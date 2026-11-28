@@ -228,12 +228,15 @@ class AiAssistantController extends Controller
             return response()->json(['success' => false, 'message' => 'API key Gemini belum diatur, indeks tidak dapat dibuat.'], 422);
         }
         $result = $indexer->sync();
+        $pending = $result['remaining'] > 0
+            ? " {$result['remaining']} potongan menunggu dan dilanjutkan otomatis oleh jadwal 10 menit."
+            : '';
 
         return response()->json([
             'success' => $result['error'] === null,
             'message' => $result['error'] === null
-                ? "Indeks diperbarui: {$result['embedded']} potongan di-embed, {$result['unchanged']} tidak berubah, {$result['deleted']} dihapus."
-                : 'Sebagian gagal: ' . $result['error'],
+                ? "Indeks diperbarui: {$result['embedded']} potongan di-embed, {$result['unchanged']} tidak berubah, {$result['deleted']} dihapus." . $pending
+                : "Sebagian gagal ({$result['embedded']} potongan tersimpan): " . $result['error'],
             'data'    => ['result' => $result, 'status' => app(\App\Services\Ai\SemanticRetriever::class)->status()],
         ], $result['error'] === null ? 200 : 502);
     }

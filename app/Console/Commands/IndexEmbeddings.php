@@ -15,11 +15,14 @@ class IndexEmbeddings extends Command
     {
         $r = $indexer->sync((bool) $this->option('force'));
 
-        $this->table(['Dokumen', 'Potongan', 'Di-embed', 'Tidak berubah', 'Dihapus'], [[$r['documents'], $r['chunks'], $r['embedded'], $r['unchanged'], $r['deleted']]]);
+        $this->table(['Dokumen', 'Potongan', 'Di-embed', 'Tidak berubah', 'Dihapus', 'Menunggu'], [[$r['documents'], $r['chunks'], $r['embedded'], $r['unchanged'], $r['deleted'], $r['remaining']]]);
         if ($r['error']) {
             $this->error('Sebagian gagal: ' . $r['error']);
 
             return self::FAILURE;
+        }
+        if ($r['remaining'] > 0) {
+            $this->info("{$r['remaining']} potongan dilanjutkan pada jadwal berikutnya (dibatasi agar tidak melampaui kuota per menit).");
         }
 
         return self::SUCCESS;

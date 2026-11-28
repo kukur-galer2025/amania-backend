@@ -33,6 +33,12 @@ class EmbeddingClient
         return self::DIMS;
     }
 
+    /** Jumlah teks per permintaan batch; pengindeks menyimpan hasil per batch agar kemajuan tidak hilang. */
+    public function batchSize(): int
+    {
+        return self::BATCH;
+    }
+
     public function isAvailable(): bool
     {
         return (bool) config('services.gemini.api_key');
@@ -114,7 +120,12 @@ class EmbeddingClient
 
                 return array_map(fn ($e) => VectorMath::normalize(array_map('floatval', $e['values'] ?? [])), $emb);
             }
-            if ($attempt >= $retries || !in_array($res->status(), [429, 500, 503], true)) {
+            // 429 tidak dicoba ulang: batas per menit belum pulih dalam beberapa detik, dan setiap teks
+            // dalam batch dihitung sebagai satu permintaan sehingga coba ulang justru menghabiskan kuota harian.
+            if ($res->status() === 429) {
+                throw new EmbeddingRateLimited('Embedding API HTTP 429: ' . mb_substr($res->body(), 0, 200));
+            }
+            if ($attempt >= $retries || !in_array($res->status(), [500, 503], true)) {
                 throw new \RuntimeException("Embedding API HTTP {$res->status()}: " . mb_substr($res->body(), 0, 200));
             }
             $attempt++;

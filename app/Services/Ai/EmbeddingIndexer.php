@@ -7,6 +7,7 @@ use App\Models\AiKnowledgeItem;
 use App\Models\Course;
 use App\Models\EProduct;
 use App\Models\Event;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -21,6 +22,10 @@ class EmbeddingIndexer
     private const CHUNK_SIZE = 600;
     private const CHUNK_OVERLAP = 100;
     private const MAX_EVENTS = 200;
+    /** Di bawah batas tier gratis (100 teks per menit); dapat diubah lewat config services.gemini.embedding_max_per_run. */
+    private const MAX_PER_RUN = 90;
+    private const COOLDOWN_KEY = 'ai_assistant:embedding:index_cooldown';
+    private const COOLDOWN_SECONDS = 3600;
 
     public function __construct(
         private EmbeddingClient $client,
@@ -30,11 +35,11 @@ class EmbeddingIndexer
     }
 
     /**
-     * @return array{documents:int, chunks:int, embedded:int, unchanged:int, deleted:int, error:?string}
+     * @return array{documents:int, chunks:int, embedded:int, unchanged:int, deleted:int, remaining:int, error:?string}
      */
     public function sync(bool $force = false): array
     {
-        $stats = ['documents' => 0, 'chunks' => 0, 'embedded' => 0, 'unchanged' => 0, 'deleted' => 0, 'error' => null];
+        $stats = ['documents' => 0, 'chunks' => 0, 'embedded' => 0, 'unchanged' => 0, 'deleted' => 0, 'remaining' => 0, 'error' => null];
 
         $wanted = [];   // "type:id:chunk" => ['type','id','chunk','text','hash']
         foreach ($this->documents() as $doc) {
@@ -71,27 +76,63 @@ class EmbeddingIndexer
         }
 
         if ($todo) {
-            try {
-                $vectors = $this->client->embedDocuments(array_column($todo, 'text'));
-                $i = 0;
-                foreach ($todo as $w) {
-                    AiEmbedding::updateOrCreate(
-                        ['source_type' => $w['type'], 'source_id' => $w['id'], 'chunk_index' => $w['chunk']],
-                        ['content' => $w['text'], 'content_hash' => $w['hash'], 'model' => $this->client->model(),
-                         'dims' => $this->client->dimensions(), 'vector' => VectorMath::pack($vectors[$i++])]
-                    );
-                    $stats['embedded']++;
-                }
-            } catch (\Throwable $e) {
-                // Indeks lama tetap dipakai; retrieval hibrida turun ke kata kunci bila indeks kosong.
-                $stats['error'] = $e->getMessage();
-                Log::warning('Indexing embedding gagal: ' . $e->getMessage());
-            }
+            $this->embedTodo(array_values($todo), $stats);
         }
 
         SemanticRetriever::flushCache();
 
         return $stats;
+    }
+
+    /**
+     * Embed potongan secara bertahap dan hemat kuota:
+     * - paling banyak MAX_PER_RUN potongan per jalan (setiap teks dihitung satu permintaan oleh API, sehingga
+     *   batas per menit tidak terlampaui); sisanya dilanjutkan jadwal berikutnya;
+     * - hasil disimpan per batch, sehingga kegagalan batch berikutnya tidak membuang batch yang sudah berhasil;
+     * - saat API membalas 429, pengindeksan berhenti dan ditunda COOLDOWN_SECONDS tanpa memanggil API lagi.
+     */
+    private function embedTodo(array $todo, array &$stats): void
+    {
+        $until = Cache::get(self::COOLDOWN_KEY);
+        if ($until) {
+            $stats['remaining'] = count($todo);
+            $stats['error'] = 'Batas kuota embedding Gemini tercapai; pengindeksan dilanjutkan otomatis setelah ' . $until . '.';
+
+            return;
+        }
+
+        $max = max(1, (int) config('services.gemini.embedding_max_per_run', self::MAX_PER_RUN));
+        $stats['remaining'] = max(0, count($todo) - $max);
+
+        foreach (array_chunk(array_slice($todo, 0, $max), max(1, $this->client->batchSize())) as $batch) {
+            try {
+                $vectors = $this->client->embedDocuments(array_column($batch, 'text'));
+            } catch (EmbeddingRateLimited $e) {
+                $until = now()->addSeconds(self::COOLDOWN_SECONDS)->format('H:i');
+                Cache::put(self::COOLDOWN_KEY, $until, self::COOLDOWN_SECONDS);
+                $stats['remaining'] = count($todo) - $stats['embedded'];
+                $stats['error'] = 'Batas kuota embedding Gemini tercapai (HTTP 429); pengindeksan dilanjutkan otomatis setelah ' . $until . '.';
+                Log::warning('Indexing embedding ditunda: ' . $e->getMessage());
+
+                return;
+            } catch (\Throwable $e) {
+                // Indeks lama tetap dipakai; retrieval hibrida turun ke kata kunci bila indeks kosong.
+                $stats['remaining'] = count($todo) - $stats['embedded'];
+                $stats['error'] = $e->getMessage();
+                Log::warning('Indexing embedding gagal: ' . $e->getMessage());
+
+                return;
+            }
+
+            foreach ($batch as $i => $w) {
+                AiEmbedding::updateOrCreate(
+                    ['source_type' => $w['type'], 'source_id' => $w['id'], 'chunk_index' => $w['chunk']],
+                    ['content' => $w['text'], 'content_hash' => $w['hash'], 'model' => $this->client->model(),
+                     'dims' => $this->client->dimensions(), 'vector' => VectorMath::pack($vectors[$i])]
+                );
+                $stats['embedded']++;
+            }
+        }
     }
 
     /** @return array<int, array{type:string,id:int,title:string,text:string}> */
