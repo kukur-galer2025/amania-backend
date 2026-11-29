@@ -46,12 +46,28 @@ class CatalogCards
      */
     public function forAnswer(string $answer, int $max = self::MAX_CARDS): array
     {
-        if (!preg_match_all('#\]\(/(e-products|courses|events)/([A-Za-z0-9\-]{1,200})\)#', $answer, $m, PREG_SET_ORDER)) {
+        // Gaya tulisan model tidak konsisten: kadang [Judul](/e-products/slug), kadang "[/e-products/slug]", path
+        // polos, atau hanya judul tebal tanpa tautan. Semua bentuk itu dikenali; urutan kartu = urutan kemunculan.
+        $refs = []; // offset => [type, slug]
+        if (preg_match_all('#(?<![\w.\-/])/(e-products|courses|events)/([A-Za-z0-9\-]{1,200})#', $answer, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+            foreach ($m as $x) {
+                $refs[$x[0][1]] = [$x[1][0], $x[2][0]];
+            }
+        }
+        if (preg_match_all('#\*\*([^*\n]{3,200})\*\*#u', $answer, $b, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+            foreach ($b as $x) {
+                if ($hit = $this->titleMatch($x[1][0])) {
+                    $refs[$x[0][1]] ??= $hit;
+                }
+            }
+        }
+        if (!$refs) {
             return [];
         }
+        ksort($refs);
 
         $wanted = [];
-        foreach ($m as [, $type, $slug]) {
+        foreach ($refs as [$type, $slug]) {
             $wanted["{$type}:{$slug}"] ??= [$type, $slug];
         }
         $wanted = array_slice(array_values($wanted), 0, $max);
@@ -82,6 +98,45 @@ class CatalogCards
         }
 
         return $cards;
+    }
+
+    private ?array $titleIndex = null;
+
+    private static function norm(string $s): string
+    {
+        return trim(preg_replace('/\s+/u', ' ', preg_replace('/[^\p{L}\p{N}]+/u', ' ', mb_strtolower(strip_tags($s)))));
+    }
+
+    /**
+     * Judul tebal pada jawaban → e-product/kursus TERBIT dengan judul tersebut. Cocok bila sama persis, atau
+     * (minimal 2 kata & 8 huruf) merupakan bagian dari tepat SATU judul, mis. "Audit Sistem Informasi" →
+     * "E-Book: Audit Sistem Informasi". Ambigu = tidak dibuatkan kartu.
+     */
+    private function titleMatch(string $bold): ?array
+    {
+        $q = self::norm($bold);
+        if ($q === '') {
+            return null;
+        }
+
+        $this->titleIndex ??= array_merge(
+            EProduct::where('is_published', true)->get(['title', 'slug'])
+                ->map(fn ($p) => [self::norm($p->title), 'e-products', $p->slug])->all(),
+            Course::where('is_published', true)->get(['title', 'slug'])
+                ->map(fn ($c) => [self::norm($c->title), 'courses', $c->slug])->all(),
+        );
+
+        foreach ($this->titleIndex as [$t, $type, $slug]) {
+            if ($t === $q) {
+                return [$type, $slug];
+            }
+        }
+        if (mb_strlen($q) < 8 || substr_count($q, ' ') < 1) {
+            return null;
+        }
+        $hits = array_values(array_filter($this->titleIndex, fn ($i) => str_contains(' ' . $i[0] . ' ', ' ' . $q . ' ')));
+
+        return count($hits) === 1 ? [$hits[0][1], $hits[0][2]] : null;
     }
 
     public function eproduct(EProduct $p): array
