@@ -435,7 +435,10 @@ class KnowledgeBase
                 usort($finished, fn ($x, $y) => $y['end'] <=> $x['end']);
                 $ctx .= "--- WEBINAR SUDAH SELESAI (hanya riwayat; TIDAK bisa didaftar; jangan sebut kuota/harga) ---\n";
                 foreach (array_slice($finished, 0, 5) as $f) {
-                    $ctx .= "- {$f['e']['title']} (selesai " . EventSchedule::format($f['end'], false) . ")\n";
+                    // Waktu & venue tetap disertakan: pengguna sering menanyakan riwayat (sertifikat, rekaman, dsb.)
+                    $mulai = $f['start'] ? '; dimulai ' . EventSchedule::format($f['start']) . ' WIB' : '';
+                    $ctx .= "- {$f['e']['title']} (selesai " . EventSchedule::format($f['end'], false)
+                        . "{$mulai}; venue: {$f['e']['venue']})\n";
                 }
                 $hidden = $finishedTotal - min(5, count($finished));
                 if ($hidden > 0) {

@@ -329,6 +329,23 @@ class EventAssistantController extends Controller
                 }
             }
 
+            // Kartu bergambar untuk item katalog yang ditautkan model. Datanya diambil ulang dari basis data
+            // (hanya item terbit), jadi gambar/harga pada kartu tidak berasal dari teks model. Gagal = tanpa kartu.
+            if ($emitted && !$truncated && !$aborted && !$leaked) {
+                try {
+                    $cards = app(\App\Services\Ai\CatalogCards::class)->forAnswer($fullResponse);
+                } catch (\Throwable $e) {
+                    $cards = [];
+                    \Illuminate\Support\Facades\Log::warning('Kartu katalog gagal disusun: ' . $e->getMessage());
+                }
+                if ($cards) {
+                    $emit("\n");
+                    foreach ($cards as $card) {
+                        $emit(\App\Services\Ai\CatalogCards::marker($card));
+                    }
+                }
+            }
+
             if ($debug) {
                 echo ": debug_status=" . json_encode($meta + ['engine' => $emitted ? 'gemini' : 'fallback', 'route' => $decision->tier, 'intent' => $decision->intent, 'confidence' => $decision->confidence]) . "\n\n";
                 SseOutput::flush();

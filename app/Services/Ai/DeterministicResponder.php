@@ -370,6 +370,7 @@ class DeterministicResponder
                 'subtitle' => 'Sisa kuota: ' . ($rem === null ? 'tanpa batas' : "{$rem} kursi") . " | Biaya: {$price}",
                 'badge' => ['label' => $rem === null ? 'Terbuka' : ($rem === 0 ? 'Penuh' : "{$rem} Slot"), 'color' => ($rem !== null && $rem <= 10) ? 'red' : 'blue'],
                 'detail' => $e->venue ?: 'Online', 'link' => "/events/{$e->slug}", 'icon' => 'calendar',
+                'variant' => 'catalog', 'image' => CatalogCards::image($e->image),
             ]);
         }
         if ($n > self::MAX_LIST) {
@@ -401,6 +402,7 @@ class DeterministicResponder
             $out[] = $this->card([
                 'type' => 'course', 'title' => $c->title, 'subtitle' => "Level: {$lvl} | {$cat}",
                 'badge' => ['label' => $price, 'color' => 'green'], 'detail' => 'Bersertifikat Resmi', 'link' => "/courses/{$c->slug}", 'icon' => 'course',
+                'variant' => 'catalog', 'image' => CatalogCards::image($c->thumbnail),
             ]);
         }
         if ($total > self::MAX_LIST) {
@@ -431,6 +433,7 @@ class DeterministicResponder
             $out[] = $this->card([
                 'type' => 'eproduct', 'title' => $p->title, 'subtitle' => "Kategori: {$cat}",
                 'badge' => ['label' => $price, 'color' => 'violet'], 'detail' => 'Akses Selamanya', 'link' => "/e-products/{$p->slug}", 'icon' => 'package',
+                'variant' => 'catalog', 'image' => CatalogCards::image($p->cover_image),
             ]);
         }
         if ($total > self::MAX_LIST) {

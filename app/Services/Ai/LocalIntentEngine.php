@@ -321,6 +321,11 @@ class LocalIntentEngine
             ]);
             $responseChunks[] = "[CARD:{$csCard}]\n";
         }
+        // ── INTENT 3B: PENCARIAN KATALOG BERDASARKAN KATA KUNCI ("ada buku tentang X?", "harga Y", "termahal") ──
+        // null = pertanyaan tidak memuat kata kunci spesifik → lanjut ke daftar umum di bawah.
+        elseif (($found = $this->catalogSearch($q, $topicEvent, $topicEproduct, $topicCourse, $topicPayment || $weakCs)) !== null) {
+            $responseChunks = $found;
+        }
         // ── INTENT 4: WEBINAR / EVENT & SISA KUOTA ──
         elseif ($topicEvent) {
             // Pisahkan webinar yang masih tersedia dari yang sudah selesai (selaras dengan konteks Gemini).
@@ -476,5 +481,200 @@ class LocalIntentEngine
         }
 
         return $responseChunks;
+    }
+
+    /** Kata umum yang tidak membedakan satu item katalog dengan item lain (bukan kata kunci pencarian). */
+    private const STOPWORDS = [
+        'ada', 'adakah', 'apa', 'apakah', 'saja', 'aja', 'yang', 'yg', 'untuk', 'utk', 'buat', 'tentang', 'soal', 'mengenai', 'terkait',
+        'seputar', 'dengan', 'dan', 'atau', 'di', 'ke', 'dari', 'pada', 'ini', 'itu', 'tsb', 'saya', 'aku', 'kami', 'kita', 'anda', 'kamu',
+        'kak', 'kakak', 'min', 'admin', 'mas', 'mbak', 'pak', 'bu', 'bro', 'sis', 'gan', 'halo', 'hai', 'hi', 'tolong', 'mohon', 'bisa', 'boleh',
+        'mau', 'ingin', 'pengen', 'pingin', 'lagi', 'sedang', 'cari', 'mencari', 'carikan', 'beli', 'membeli', 'jual', 'dijual', 'punya',
+        'rekomendasi', 'rekomendasikan', 'sarankan', 'saran', 'cocok', 'bagus', 'terbaik', 'populer', 'menarik', 'premium', 'digital',
+        'harga', 'harganya', 'berapa', 'biaya', 'biayanya', 'tarif', 'bayar', 'ya', 'yah', 'dong', 'deh', 'nih', 'sih', 'kah', 'kok', 'tidak',
+        'gak', 'nggak', 'ngga', 'ga', 'enggak', 'belum', 'sudah', 'udah', 'tersedia', 'sedia', 'online', 'daring', 'terbaru', 'baru', 'info',
+        'lengkap', 'detail', 'tunjukkan', 'tampilkan', 'lihat', 'sebutkan', 'kasih', 'beri', 'berikan', 'kapan', 'mana', 'dimana', 'jam',
+        'tanggal', 'jadwal', 'waktu', 'dalam', 'dekat', 'terdekat', 'akan', 'datang', 'mendatang', 'bulan', 'minggu', 'hari', 'sekarang',
+        'saat', 'kini', 'masih', 'buka', 'dibuka', 'sisa', 'kuota', 'kursi', 'slot', 'daftar', 'mendaftar', 'ikut', 'mengikuti', 'lama',
+        'webinar', 'event', 'seminar', 'acara', 'workshop', 'e', 'product', 'products', 'produk', 'eproduct', 'modul', 'ebook', 'book',
+        'buku', 'template', 'kursus', 'course', 'courses', 'kelas', 'pelatihan', 'belajar', 'materi', 'dr', 'prof', 'paling', 'termahal',
+        'mahal', 'termurah', 'murah', 'gratis', 'free', 'gratisan', 'tanpa', 'sertifikat', 'bersertifikat', 'akses', 'video',
+    ];
+
+    /** Kata umum, termasuk bentuk berpartikel ("kursusnya", "adakah", "bisakah"). */
+    private function isStopword(string $t): bool
+    {
+        if (in_array($t, self::STOPWORDS, true)) {
+            return true;
+        }
+        foreach (['nya', 'kah', 'lah'] as $suffix) {
+            if (str_ends_with($t, $suffix) && in_array(mb_substr($t, 0, -mb_strlen($suffix)), self::STOPWORDS, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Pecah teks menjadi token huruf/angka (HTML & entitas dibersihkan). */
+    private function tokens(string $text): array
+    {
+        $text = mb_strtolower(html_entity_decode(strip_tags($text), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        return array_values(array_filter(preg_split('/[^\p{L}\p{N}]+/u', $text) ?: [], fn ($t) => $t !== ''));
+    }
+
+    /**
+     * Kata kunci cocok dengan token bila sama persis, kata kunci awalan token ("informati" ~ "informatika"),
+     * atau kata kunci = token + imbuhan umum ("peternakan" ~ "peternak"). Imbuhan lain tidak dianggap sama
+     * agar nama produk spesifik tidak tertukar ("presentasiku" ≠ "presentasi").
+     */
+    private function tokenHit(string $kw, array $tokens): bool
+    {
+        foreach ($tokens as $t) {
+            if ($t === $kw || (mb_strlen($kw) >= 4 && str_starts_with($t, $kw))) {
+                return true;
+            }
+            if (mb_strlen($t) >= 5 && str_starts_with($kw, $t)
+                && in_array(mb_substr($kw, mb_strlen($t)), ['an', 'nya', 'kan', 'i'], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Pencarian katalog untuk mesin fallback: hanya item TERBIT (e-product/kursus), cocok dengan kata kunci pada
+     * judul (bobot 3), kategori (2), atau deskripsi (1). Bila tidak ada yang cocok, jawab jujur "belum ada"
+     * alih-alih menampilkan seluruh katalog. Mengembalikan null bila pertanyaan tidak memuat kata kunci spesifik.
+     */
+    private function catalogSearch(string $q, bool $topicEvent, bool $topicEproduct, bool $topicCourse, bool $notSearch): ?array
+    {
+        // Pertanyaan pembayaran atau keluhan ("ada error di materi kelas X") bukan pencarian katalog.
+        if ($notSearch) {
+            return null;
+        }
+        $anyCatalogTopic = $topicEvent || $topicEproduct || $topicCourse;
+        $shopCue = $this->hasTerm($q, ['harga', 'beli', 'membeli', 'jual', 'cari', 'carikan', 'rekomendasi', 'rekomendasikan']);
+        if (!$anyCatalogTopic && !$shopCue) {
+            return null;
+        }
+
+        $sort = match (true) {
+            $this->hasTerm($q, ['termahal', 'paling mahal']) => 'desc',
+            $this->hasTerm($q, ['termurah', 'paling murah']) => 'asc',
+            default => null,
+        };
+        $freeOnly = $this->hasTerm($q, ['gratis', 'gratisan', 'free'], true);
+        $keywords = array_values(array_unique(array_filter(
+            $this->tokens($q),
+            fn ($t) => mb_strlen($t) >= 2 && !$this->isStopword($t) && !ctype_digit($t)
+        )));
+        if (!$keywords && !$sort && !$freeOnly) {
+            return null;
+        }
+
+        // Cakupan: sesuai topik yang disebut; tanpa topik (mis. "harga Presentasiku") → semua jenis.
+        $wantEvent = $topicEvent || !$anyCatalogTopic;
+        $wantEproduct = $topicEproduct || !$anyCatalogTopic;
+        $wantCourse = $topicCourse || !$anyCatalogTopic;
+        if ($sort || $freeOnly) {
+            $wantEvent = $wantEvent && !$wantEproduct && !$wantCourse; // harga relevan untuk produk & kursus
+        }
+
+        $items = collect();
+        if ($wantEproduct) {
+            foreach (EProduct::where('is_published', true)->with('category')->get() as $p) {
+                $items->push(['type' => 'eproduct', 'model' => $p, 'title' => $p->title, 'cat' => $p->category?->name, 'desc' => $p->description, 'price' => (int) $p->price]);
+            }
+        }
+        if ($wantCourse) {
+            foreach (Course::where('is_published', true)->with('category')->get() as $c) {
+                $items->push(['type' => 'course', 'model' => $c, 'title' => $c->title, 'cat' => $c->category?->name, 'desc' => $c->description, 'price' => (int) $c->price]);
+            }
+        }
+        if ($wantEvent) {
+            foreach (Event::orderByDesc('start_time')->get() as $e) {
+                $items->push(['type' => 'event', 'model' => $e, 'title' => $e->title, 'cat' => null, 'desc' => $e->description, 'price' => (int) $e->basic_price]);
+            }
+        }
+        if ($freeOnly) {
+            $items = $items->filter(fn ($i) => $i['price'] === 0);
+        }
+
+        if ($keywords) {
+            $items = $items->map(function ($i) use ($keywords) {
+                $tt = $this->tokens($i['title']);
+                $ct = $this->tokens((string) $i['cat']);
+                $dt = $this->tokens((string) $i['desc']);
+                $score = 0;
+                $titleHits = 0;
+                $descHits = 0;
+                foreach ($keywords as $kw) {
+                    if ($this->tokenHit($kw, $tt)) { $score += 3; $titleHits++; }
+                    elseif ($this->tokenHit($kw, $ct)) { $score += 2; $titleHits++; }
+                    elseif ($this->tokenHit($kw, $dt)) { $score += 1; $descHits++; }
+                }
+                // Cukup satu kata di judul/kategori; dari deskripsi saja harus mayoritas kata kunci (kurangi kecocokan kebetulan).
+                $i['score'] = ($titleHits > 0 || $descHits >= max(2, (int) ceil(count($keywords) * 0.6))) ? $score : 0;
+                return $i;
+            })->filter(fn ($i) => $i['score'] > 0);
+
+            $best = $items->max('score') ?? 0;
+            $items = $items->filter(fn ($i) => $i['score'] >= $best * 0.7)->sortByDesc('score');
+        }
+        if ($sort) {
+            $items = $sort === 'desc' ? $items->sortByDesc('price') : $items->filter(fn ($i) => $i['price'] > 0)->sortBy('price');
+        }
+        $items = $items->values()->take($sort ? 3 : 5);
+
+        $kinds = array_values(array_filter([$wantEvent ? 'webinar' : null, $wantCourse ? 'kursus' : null, $wantEproduct ? 'e-product' : null]));
+        $what = count($kinds) > 1 ? implode(', ', array_slice($kinds, 0, -1)) . ', atau ' . end($kinds) : $kinds[0];
+        $whatAnd = count($kinds) > 1 ? implode(', ', array_slice($kinds, 0, -1)) . ' dan ' . end($kinds) : $kinds[0];
+        $topicLabel = $keywords ? '“' . implode(' ', $keywords) . '”' : null;
+
+        if ($items->isEmpty()) {
+            $chunks = ["Maaf, saat ini **belum ada {$what}**" . ($topicLabel ? " yang sesuai dengan {$topicLabel}" : ($freeOnly ? ' yang gratis' : '')) . " di katalog Amania. 🙏\n\n"];
+            $links = array_filter([
+                $wantEvent ? '[Katalog Webinar](/events)' : null,
+                $wantCourse ? '[Kursus Online](/courses)' : null,
+                $wantEproduct ? '[E-Products](/e-products)' : null,
+            ]);
+            $chunks[] = 'Anda bisa melihat pilihan lain di ' . implode(', ', $links) . ', atau hubungi [Customer Service](' . $this->settings->csWaUrl() . ") bila mencari materi tertentu.\n";
+            return $chunks;
+        }
+
+        $intro = match (true) {
+            $sort === 'desc' => "Berikut {$whatAnd} dengan harga **tertinggi** di Amania:\n\n",
+            $sort === 'asc' => "Berikut {$whatAnd} berbayar dengan harga **terendah** di Amania:\n\n",
+            $freeOnly && !$keywords => "Berikut {$whatAnd} yang bisa Anda dapatkan **gratis**:\n\n",
+            default => "Berikut yang saya temukan" . ($topicLabel ? " untuk {$topicLabel}" : '') . ":\n\n",
+        };
+        $chunks = [$intro];
+        $cards = app(CatalogCards::class);
+        $now = now();
+
+        foreach ($items as $i) {
+            $m = $i['model'];
+            $price = CatalogCards::rupiah($i['price']);
+            if ($i['type'] === 'event') {
+                $status = EventSchedule::status($m->start_time, $m->end_time, $now);
+                $statusLabel = match ($status) {
+                    EventSchedule::FINISHED => 'sudah selesai',
+                    EventSchedule::ONGOING => 'sedang berlangsung',
+                    default => 'akan datang',
+                };
+                $chunks[] = "• **[{$m->title}](/events/{$m->slug})** · _{$statusLabel}_\n";
+                $chunks[] = '  ⏰ ' . ($m->start_time ? EventSchedule::format($m->start_time) . ' WIB' : 'Jadwal menyusul')
+                    . " · 📍 {$m->venue} · 💰 {$price}"
+                    . ($m->premium_price ? ' (Premium: ' . CatalogCards::rupiah((int) $m->premium_price) . ')' : '') . "\n\n";
+                $card = $cards->event($m);
+            } else {
+                $base = $i['type'] === 'course' ? '/courses' : '/e-products';
+                $chunks[] = "• **[{$m->title}]({$base}/{$m->slug})** — **{$price}**"
+                    . ($i['cat'] ? " · {$i['cat']}" : '') . "\n";
+                $card = $i['type'] === 'course' ? $cards->course($m) : $cards->eproduct($m);
+            }
+            $chunks[] = CatalogCards::marker($card);
+        }
+
+        return $chunks;
     }
 }
