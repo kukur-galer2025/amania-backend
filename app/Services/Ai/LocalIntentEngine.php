@@ -498,6 +498,12 @@ class LocalIntentEngine
         'webinar', 'event', 'seminar', 'acara', 'workshop', 'e', 'product', 'products', 'produk', 'eproduct', 'modul', 'ebook', 'book',
         'buku', 'template', 'kursus', 'course', 'courses', 'kelas', 'pelatihan', 'belajar', 'materi', 'dr', 'prof', 'paling', 'termahal',
         'mahal', 'termurah', 'murah', 'gratis', 'free', 'gratisan', 'tanpa', 'sertifikat', 'bersertifikat', 'akses', 'video',
+        // kata obrolan sehari-hari
+        'kalo', 'kalau', 'klo', 'jika', 'bila', 'apabila', 'disini', 'sini', 'situ', 'disitu', 'relevan', 'sesuai', 'amania', 'gimana',
+        'bagaimana', 'gmn', 'tau', 'tahu', 'kira', 'kira2', 'kayak', 'seperti', 'semacam', 'sejenis', 'jenis', 'macam', 'bagi', 'agar',
+        'supaya', 'biar', 'bantu', 'membantu', 'butuh', 'perlu', 'memerlukan', 'pelajari', 'mempelajari', 'paham', 'memahami', 'dapat',
+        'mendapatkan', 'nanya', 'tanya', 'bertanya', 'mohon', 'terima', 'kasih', 'makasih', 'selamat', 'pagi', 'siang', 'sore', 'malam',
+        'salam', 'assalamualaikum', 'permisi', 'maaf', 'sebenarnya', 'pengin', 'kepengen', 'juga', 'lain', 'lainnya', 'banyak', 'beberapa',
     ];
 
     /** Kata umum, termasuk bentuk berpartikel ("kursusnya", "adakah", "bisakah"). */
@@ -540,6 +546,73 @@ class LocalIntentEngine
         return false;
     }
 
+    /** Kumpulan item yang dicari: hanya e-product/kursus TERBIT, ditambah webinar bila diminta. */
+    private function searchPool(bool $wantEvent, bool $wantEproduct, bool $wantCourse, bool $freeOnly): \Illuminate\Support\Collection
+    {
+        $items = collect();
+        if ($wantEproduct) {
+            foreach (EProduct::where('is_published', true)->with('category')->get() as $p) {
+                $items->push(['type' => 'eproduct', 'model' => $p, 'title' => $p->title, 'cat' => $p->category?->name, 'desc' => $p->description, 'price' => (int) $p->price]);
+            }
+        }
+        if ($wantCourse) {
+            foreach (Course::where('is_published', true)->with('category')->get() as $c) {
+                $items->push(['type' => 'course', 'model' => $c, 'title' => $c->title, 'cat' => $c->category?->name, 'desc' => $c->description, 'price' => (int) $c->price]);
+            }
+        }
+        if ($wantEvent) {
+            foreach (Event::orderByDesc('start_time')->get() as $e) {
+                $items->push(['type' => 'event', 'model' => $e, 'title' => $e->title, 'cat' => null, 'desc' => $e->description, 'price' => (int) $e->basic_price]);
+            }
+        }
+
+        return $freeOnly ? $items->filter(fn ($i) => $i['price'] === 0)->values() : $items;
+    }
+
+    /**
+     * Skor kecocokan kata kunci: judul (3), kategori (2), deskripsi (1). Kata yang tidak muncul di item mana pun
+     * tidak membantu, dan kata yang muncul di sebagian besar item tidak membedakan (mirip IDF); keduanya diabaikan
+     * selama masih ada kata kunci lain yang lebih spesifik.
+     */
+    private function scoreItems(\Illuminate\Support\Collection $items, array $keywords): \Illuminate\Support\Collection
+    {
+        $items = $items->map(fn ($i) => $i + [
+            'tt' => $this->tokens($i['title']), 'ct' => $this->tokens((string) $i['cat']), 'dt' => $this->tokens((string) $i['desc']),
+        ]);
+
+        $df = [];
+        foreach ($keywords as $kw) {
+            $df[$kw] = $items->filter(fn ($i) => $this->tokenHit($kw, $i['tt']) || $this->tokenHit($kw, $i['ct']) || $this->tokenHit($kw, $i['dt']))->count();
+        }
+        $eff = array_values(array_filter($keywords, fn ($kw) => $df[$kw] > 0));
+        if (count($eff) > 1) {
+            $limit = max(3, (int) floor($items->count() * 0.4));
+            $rare = array_values(array_filter($eff, fn ($kw) => $df[$kw] <= $limit));
+            $eff = $rare ?: $eff;
+        }
+        if (!$eff) {
+            return collect();
+        }
+
+        $items = $items->map(function ($i) use ($eff) {
+            $score = 0;
+            $titleHits = 0;
+            $descHits = 0;
+            foreach ($eff as $kw) {
+                if ($this->tokenHit($kw, $i['tt'])) { $score += 3; $titleHits++; }
+                elseif ($this->tokenHit($kw, $i['ct'])) { $score += 2; $titleHits++; }
+                elseif ($this->tokenHit($kw, $i['dt'])) { $score += 1; $descHits++; }
+            }
+            // Cukup satu kata di judul/kategori; dari deskripsi saja harus mayoritas kata kunci (kurangi kecocokan kebetulan).
+            $i['score'] = ($titleHits > 0 || $descHits >= max(2, (int) ceil(count($eff) * 0.6))) ? $score : 0;
+            return $i;
+        })->filter(fn ($i) => $i['score'] > 0);
+
+        $best = $items->max('score') ?? 0;
+
+        return $items->filter(fn ($i) => $i['score'] >= $best * 0.7)->sortByDesc('score')->values();
+    }
+
     /**
      * Pencarian katalog untuk mesin fallback: hanya item TERBIT (e-product/kursus), cocok dengan kata kunci pada
      * judul (bobot 3), kategori (2), atau deskripsi (1). Bila tidak ada yang cocok, jawab jujur "belum ada"
@@ -579,46 +652,16 @@ class LocalIntentEngine
             $wantEvent = $wantEvent && !$wantEproduct && !$wantCourse; // harga relevan untuk produk & kursus
         }
 
-        $items = collect();
-        if ($wantEproduct) {
-            foreach (EProduct::where('is_published', true)->with('category')->get() as $p) {
-                $items->push(['type' => 'eproduct', 'model' => $p, 'title' => $p->title, 'cat' => $p->category?->name, 'desc' => $p->description, 'price' => (int) $p->price]);
-            }
-        }
-        if ($wantCourse) {
-            foreach (Course::where('is_published', true)->with('category')->get() as $c) {
-                $items->push(['type' => 'course', 'model' => $c, 'title' => $c->title, 'cat' => $c->category?->name, 'desc' => $c->description, 'price' => (int) $c->price]);
-            }
-        }
-        if ($wantEvent) {
-            foreach (Event::orderByDesc('start_time')->get() as $e) {
-                $items->push(['type' => 'event', 'model' => $e, 'title' => $e->title, 'cat' => null, 'desc' => $e->description, 'price' => (int) $e->basic_price]);
-            }
-        }
-        if ($freeOnly) {
-            $items = $items->filter(fn ($i) => $i['price'] === 0);
-        }
-
+        $items = $this->searchPool($wantEvent, $wantEproduct, $wantCourse, $freeOnly);
         if ($keywords) {
-            $items = $items->map(function ($i) use ($keywords) {
-                $tt = $this->tokens($i['title']);
-                $ct = $this->tokens((string) $i['cat']);
-                $dt = $this->tokens((string) $i['desc']);
-                $score = 0;
-                $titleHits = 0;
-                $descHits = 0;
-                foreach ($keywords as $kw) {
-                    if ($this->tokenHit($kw, $tt)) { $score += 3; $titleHits++; }
-                    elseif ($this->tokenHit($kw, $ct)) { $score += 2; $titleHits++; }
-                    elseif ($this->tokenHit($kw, $dt)) { $score += 1; $descHits++; }
-                }
-                // Cukup satu kata di judul/kategori; dari deskripsi saja harus mayoritas kata kunci (kurangi kecocokan kebetulan).
-                $i['score'] = ($titleHits > 0 || $descHits >= max(2, (int) ceil(count($keywords) * 0.6))) ? $score : 0;
-                return $i;
-            })->filter(fn ($i) => $i['score'] > 0);
-
-            $best = $items->max('score') ?? 0;
-            $items = $items->filter(fn ($i) => $i['score'] >= $best * 0.7)->sortByDesc('score');
+            $found = $this->scoreItems($items, $keywords);
+            // Topik bisa tertebak terlalu sempit ("belajar parenting" → kursus, padahal produknya e-product):
+            // bila tidak ada yang cocok, cari di seluruh katalog sebelum menjawab "belum ada".
+            // Pesan "belum ada" tetap menyebut jenis yang ditanyakan pengguna.
+            if ($found->isEmpty() && $anyCatalogTopic && !($wantEvent && $wantEproduct && $wantCourse)) {
+                $found = $this->scoreItems($this->searchPool(!($sort || $freeOnly), true, true, $freeOnly), $keywords);
+            }
+            $items = $found;
         }
         if ($sort) {
             $items = $sort === 'desc' ? $items->sortByDesc('price') : $items->filter(fn ($i) => $i['price'] > 0)->sortBy('price');

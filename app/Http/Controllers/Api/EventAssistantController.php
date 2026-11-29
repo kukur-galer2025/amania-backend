@@ -307,6 +307,14 @@ class EventAssistantController extends Controller
                     $result = $this->gemini->stream($payload, $model, $geminiApiKey, $emit, $shouldStop);
                 }
 
+                // Gangguan sesaat di sisi Google (mis. 503 "model overloaded") sering pulih dalam hitungan detik:
+                // coba sekali lagi sebelum beralih ke mesin lokal. Kuota habis (429) dan timeout tidak diulang.
+                if (!$result['emitted'] && !$result['aborted'] && in_array($result['http_code'], [500, 502, 503, 504], true)) {
+                    \Illuminate\Support\Facades\Log::info("Gemini HTTP {$result['http_code']}; mencoba ulang sekali.");
+                    usleep(1_200_000);
+                    $result = $this->gemini->stream($payload, $model, $geminiApiKey, $emit, $shouldStop);
+                }
+
                 $emitted = $result['emitted'];
                 $aborted = $result['aborted'];
                 $truncated = $emitted && !$aborted && !$leaked
