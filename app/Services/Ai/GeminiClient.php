@@ -173,6 +173,10 @@ class GeminiClient
         }
         $status = $res->status() === 429 && !$noFreeQuota ? 'quota' : 'failed';
         $this->rememberTest($model, $status, $res->status());
+        if ($status === 'quota') {
+            // Langsung dilewati oleh pergantian otomatis (tanpa membuang satu percobaan pada pertanyaan pengguna).
+            $this->markUnavailable($model, 429, $detail . ' ' . $res->body());
+        }
 
         return ['ok' => false, 'http_code' => $res->status(), 'status' => $status, 'message' => $reason . ($detail !== '' ? ' (' . mb_substr($detail, 0, 140) . ')' : ''), 'latency_ms' => $ms];
     }
@@ -243,7 +247,12 @@ class GeminiClient
         $tested = array_keys(array_filter($this->testStatuses(), fn ($t) => in_array($t['status'] ?? '', ['ok', 'quota'], true)));
         usort($tested, fn ($a, $b) => (int) str_contains($a, 'pro') <=> (int) str_contains($b, 'pro'));
 
-        $chain = array_values(array_unique(array_merge([$primary], $tested, self::FALLBACK_MODELS)));
+        // Cadangan bawaan yang terbukti GAGAL untuk API key ini (mis. tanpa kuota gratis) tidak dicoba.
+        // Model pilihan admin tetap dicoba lebih dulu (keputusan admin).
+        $statuses = $this->testStatuses();
+        $fallbacks = array_filter(self::FALLBACK_MODELS, fn ($m) => ($statuses[$m]['status'] ?? '') !== 'failed');
+
+        $chain = array_values(array_unique(array_merge([$primary], $tested, $fallbacks)));
         $chain = array_values(array_filter($chain, fn ($m) => !$this->isUnavailable($m)));
 
         return array_slice($chain, 0, self::MAX_MODEL_ATTEMPTS);
