@@ -51,6 +51,12 @@ class EventAssistantController extends Controller
      */
     private const MIN_ANSWER_CHARS = 8;
 
+    /** Batas tunggu kata pertama per model (detik); normalnya Gemini Flash mulai menjawab dalam 1–5 detik. */
+    private const FIRST_TOKEN_TIMEOUT = 12.0;
+
+    /** Batas total seluruh percobaan Gemini (detik) sebelum mesin lokal mengambil alih. */
+    private const GEMINI_BUDGET = 30.0;
+
     public function __construct(
         private AssistantSettings $settings,
         private KnowledgeBase $knowledge,
@@ -307,28 +313,50 @@ class EventAssistantController extends Controller
 
                 // Pergantian model otomatis: kuota habis (429) atau model tidak tersedia (404) → model berikutnya,
                 // dan model itu ditandai agar pertanyaan selanjutnya langsung memakai model yang masih bisa.
+                // Batas waktu: kata pertama tiap model ≤ FIRST_TOKEN_TIMEOUT dtk, dan seluruh percobaan Gemini
+                // ≤ GEMINI_BUDGET dtk; lewat dari itu mesin lokal yang menjawab (pengguna tidak menunggu lama).
+                $deadline = microtime(true) + self::GEMINI_BUDGET;
+                $attempt = function (array $p, string $m) use ($geminiApiKey, $emit, $shouldStop, $deadline) {
+                    $wait = min(self::FIRST_TOKEN_TIMEOUT, max(1.0, $deadline - microtime(true)));
+
+                    return $this->gemini->stream($p, $m, $geminiApiKey, $emit, $shouldStop, $wait);
+                };
+
                 foreach ($chain as $i => $candidate) {
+                    if ($i > 0 && $deadline - microtime(true) < 3) {
+                        \Illuminate\Support\Facades\Log::warning('Batas waktu Gemini habis; dijawab mesin lokal.');
+                        break;
+                    }
                     $model = $candidate;
                     $attemptPayload = $this->gemini->adaptPayload($payload, $candidate);
-                    $result = $this->gemini->stream($attemptPayload, $candidate, $geminiApiKey, $emit, $shouldStop);
+                    $result = $attempt($attemptPayload, $candidate);
 
                     // Gangguan sesaat di sisi Google (mis. 503 "model overloaded") sering pulih dalam hitungan detik:
                     // model pertama dicoba sekali lagi; bila masih gagal, beralih ke model berikutnya.
                     if ($i === 0 && !$result['emitted'] && !$result['aborted'] && in_array($result['http_code'], [500, 502, 503, 504], true)) {
                         \Illuminate\Support\Facades\Log::info("Gemini HTTP {$result['http_code']} ({$candidate}); mencoba ulang sekali.");
                         usleep(1_200_000);
-                        $result = $this->gemini->stream($attemptPayload, $candidate, $geminiApiKey, $emit, $shouldStop);
+                        $result = $attempt($attemptPayload, $candidate);
                     }
 
-                    if ($result['emitted'] || $result['aborted']
-                        || !in_array($result['http_code'], [404, 429, 500, 502, 503, 504], true)) {
+                    // Sudah menjawab / dihentikan: selesai. Selain itu (kuota, tidak tersedia, gangguan, lambat,
+                    // atau ditolak) coba model berikutnya.
+                    if ($result['emitted'] || $result['aborted']) {
+                        if ($result['emitted']) {
+                            $this->gemini->markHealthy($candidate);
+                        }
                         break;
                     }
 
-                    if (in_array($result['http_code'], [404, 429], true)) {
+                    // Ditandai agar pertanyaan berikutnya langsung melewatinya: kuota habis (429), tidak tersedia (404),
+                    // atau lambat/tidak merespons (0). 400 tidak ditandai: bisa karena isi permintaan, bukan modelnya.
+                    // Galat jaringan server sendiri (http 0 tanpa first_token_timeout) tidak ditandai: bukan salah modelnya.
+                    $slowModel = $result['http_code'] === 0 && $result['curl_err'] === 'first_token_timeout';
+                    if ($slowModel || in_array($result['http_code'], [404, 429], true)) {
                         $this->gemini->markUnavailable($candidate, $result['http_code'], (string) $result['error_body']);
                     }
-                    \Illuminate\Support\Facades\Log::warning("Model Gemini '{$candidate}' gagal (HTTP {$result['http_code']}); beralih ke model berikutnya bila ada.");
+                    \Illuminate\Support\Facades\Log::warning("Model Gemini '{$candidate}' gagal (HTTP {$result['http_code']}"
+                        . ($result['curl_err'] ? ", {$result['curl_err']}" : '') . '); beralih ke model berikutnya bila ada.');
                 }
 
                 $emitted = $result['emitted'] ?? false;

@@ -234,6 +234,14 @@ class GeminiClient
 
     private const UNAVAILABLE_KEY = 'ai_assistant:model_unavailable:';
 
+    private const SLOW_STRIKES_KEY = 'ai_assistant:model_slow_strikes:';
+
+    /** Model menjawab normal: hapus hitungan "lambat" agar jeda berikutnya mulai lagi dari 10 menit. */
+    public function markHealthy(string $model): void
+    {
+        Cache::forget(self::SLOW_STRIKES_KEY . $model);
+    }
+
     /**
      * Urutan model yang dicoba: model pilihan admin, lalu model yang lulus Tes Koneksi (Flash didahulukan,
      * Pro terakhir karena kuota gratisnya kecil dan lambat), lalu cadangan bawaan. Model yang sedang
@@ -320,6 +328,12 @@ class GeminiClient
             $until = str_contains($errorBody, 'PerDay')
                 ? now('America/Los_Angeles')->addDay()->startOfDay()
                 : now()->addMinute();
+        } elseif ($httpCode === 0) {
+            // Lambat/tidak merespons: dilewati 10 menit, berlipat ganda bila terus lambat (10, 20, 40 ... maks. 6 jam),
+            // agar model yang konsisten lambat tidak terus membuat penanya menunggu. Pulih normal → hitungan direset.
+            $strikes = (int) Cache::get(self::SLOW_STRIKES_KEY . $model, 0) + 1;
+            Cache::put(self::SLOW_STRIKES_KEY . $model, $strikes, now()->addDay());
+            $until = now()->addMinutes(min(360, 10 * 2 ** ($strikes - 1)));
         } else {
             $until = now()->addHours(6);
         }
@@ -419,7 +433,7 @@ class GeminiClient
      *
      * @return array{http_code:int, curl_err:string, emitted:bool, aborted:bool, error_body:string, finish_reason:string, tokens_in:?int, tokens_out:?int}
      */
-    public function stream(array $payload, string $model, string $apiKey, callable $emit, ?callable $shouldStop = null): array
+    public function stream(array $payload, string $model, string $apiKey, callable $emit, ?callable $shouldStop = null, float $firstTokenTimeout = 0): array
     {
         $url = 'https://generativelanguage.googleapis.com/v1beta/models/' . $model . ':streamGenerateContent?alt=sse';
 
@@ -427,6 +441,8 @@ class GeminiClient
         $errorBody = '';
         $emitted = false;
         $aborted = false;
+        $slow = false; // true jika kata pertama tidak datang dalam $firstTokenTimeout detik (model "menggantung")
+        $startedAt = microtime(true);
         $lastPing = microtime(true);
         $finishReason = '';
         $usage = []; // usageMetadata dari Gemini: token ASLI yang dipakai (frame terakhir yang memuatnya)
@@ -477,12 +493,18 @@ class GeminiClient
             // Callback progres (dipanggil rutin oleh cURL) mengirim ping SSE kecil tiap ~1 detik supaya pemutusan
             // terdeteksi cepat dan transfer dibatalkan (komentar SSE ": ping" diabaikan oleh klien).
             CURLOPT_NOPROGRESS       => false,
-            CURLOPT_PROGRESSFUNCTION => function () use (&$aborted, &$lastPing, $shouldStop) {
+            CURLOPT_PROGRESSFUNCTION => function () use (&$aborted, &$lastPing, &$slow, &$emitted, $startedAt, $firstTokenTimeout, $shouldStop) {
                 if ($shouldStop && $shouldStop()) {
                     $aborted = true;
                     return 1;
                 }
                 $now = microtime(true);
+                // Belum ada satu kata pun setelah batas waktu: hentikan agar bisa beralih ke model lain
+                // (bukan menunggu batas 60 detik penuh per model).
+                if ($firstTokenTimeout > 0 && !$emitted && $now - $startedAt > $firstTokenTimeout) {
+                    $slow = true;
+                    return 1;
+                }
                 if ($now - $lastPing < 1.0) {
                     return 0;
                 }
@@ -528,6 +550,10 @@ class GeminiClient
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlErr = $aborted ? '' : curl_error($ch); // error "write" akibat pembatalan kita sendiri bukan kegagalan
         curl_close($ch);
+        if ($slow) {
+            $curlErr = 'first_token_timeout';
+            $httpCode = 0;
+        }
 
         if ($httpCode === 200 && !$aborted && trim($buffer) !== '') {
             $processLine($buffer); // baris terakhir tanpa newline
