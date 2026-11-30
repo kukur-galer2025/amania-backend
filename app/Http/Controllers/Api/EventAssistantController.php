@@ -297,26 +297,42 @@ class EventAssistantController extends Controller
 
             if ($payload) {
                 $shouldStop = function () use (&$leaked) { return $leaked; };
-                $result = $this->gemini->stream($payload, $model, $geminiApiKey, $emit, $shouldStop);
-
-                // Auto-retry jika model tidak ditemukan / deprecated (HTTP 404)
-                if ($result['http_code'] === 404 && !$result['emitted'] && $model !== GeminiClient::DEFAULT_MODEL) {
-                    // Jangan diam-diam: model pilihan admin tidak tersedia (mis. dipensiunkan Google). Catat agar bisa diperbaiki.
-                    \Illuminate\Support\Facades\Log::warning("Model Gemini '{$model}' tidak ditemukan (404); memakai model default " . GeminiClient::DEFAULT_MODEL . '. Pilih model lain di AI Assistant > Pengaturan.');
-                    $model = GeminiClient::DEFAULT_MODEL;
-                    $result = $this->gemini->stream($payload, $model, $geminiApiKey, $emit, $shouldStop);
+                $chain = $this->gemini->modelChain($model);
+                if (!$chain) {
+                    \Illuminate\Support\Facades\Log::warning('Semua model Gemini sedang habis kuota/tidak tersedia; dijawab mesin lokal.');
+                    $result = ['http_code' => 429, 'curl_err' => '', 'emitted' => false, 'aborted' => false,
+                               'error_body' => 'semua model sedang ditandai tidak tersedia', 'finish_reason' => '',
+                               'tokens_in' => null, 'tokens_out' => null];
                 }
 
-                // Gangguan sesaat di sisi Google (mis. 503 "model overloaded") sering pulih dalam hitungan detik:
-                // coba sekali lagi sebelum beralih ke mesin lokal. Kuota habis (429) dan timeout tidak diulang.
-                if (!$result['emitted'] && !$result['aborted'] && in_array($result['http_code'], [500, 502, 503, 504], true)) {
-                    \Illuminate\Support\Facades\Log::info("Gemini HTTP {$result['http_code']}; mencoba ulang sekali.");
-                    usleep(1_200_000);
-                    $result = $this->gemini->stream($payload, $model, $geminiApiKey, $emit, $shouldStop);
+                // Pergantian model otomatis: kuota habis (429) atau model tidak tersedia (404) → model berikutnya,
+                // dan model itu ditandai agar pertanyaan selanjutnya langsung memakai model yang masih bisa.
+                foreach ($chain as $i => $candidate) {
+                    $model = $candidate;
+                    $attemptPayload = $this->gemini->adaptPayload($payload, $candidate);
+                    $result = $this->gemini->stream($attemptPayload, $candidate, $geminiApiKey, $emit, $shouldStop);
+
+                    // Gangguan sesaat di sisi Google (mis. 503 "model overloaded") sering pulih dalam hitungan detik:
+                    // model pertama dicoba sekali lagi; bila masih gagal, beralih ke model berikutnya.
+                    if ($i === 0 && !$result['emitted'] && !$result['aborted'] && in_array($result['http_code'], [500, 502, 503, 504], true)) {
+                        \Illuminate\Support\Facades\Log::info("Gemini HTTP {$result['http_code']} ({$candidate}); mencoba ulang sekali.");
+                        usleep(1_200_000);
+                        $result = $this->gemini->stream($attemptPayload, $candidate, $geminiApiKey, $emit, $shouldStop);
+                    }
+
+                    if ($result['emitted'] || $result['aborted']
+                        || !in_array($result['http_code'], [404, 429, 500, 502, 503, 504], true)) {
+                        break;
+                    }
+
+                    if (in_array($result['http_code'], [404, 429], true)) {
+                        $this->gemini->markUnavailable($candidate, $result['http_code'], (string) $result['error_body']);
+                    }
+                    \Illuminate\Support\Facades\Log::warning("Model Gemini '{$candidate}' gagal (HTTP {$result['http_code']}); beralih ke model berikutnya bila ada.");
                 }
 
-                $emitted = $result['emitted'];
-                $aborted = $result['aborted'];
+                $emitted = $result['emitted'] ?? false;
+                $aborted = $result['aborted'] ?? false;
                 $truncated = $emitted && !$aborted && !$leaked
                     && mb_strlen(trim($fullResponse)) < self::MIN_ANSWER_CHARS;
                 if ($truncated) {

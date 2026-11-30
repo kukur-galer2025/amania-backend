@@ -76,6 +76,12 @@ class AiAssistantController extends Controller
             'models'  => $models,
             // Status Tes Koneksi terakhir per model (ok | quota | failed); model tanpa entri = belum dites.
             'model_status' => (object) array_intersect_key($gemini->testStatuses(), $models),
+            // Pergantian model otomatis: urutan yang akan dicoba sekarang + model yang sedang dilewati (kuota habis dsb.).
+            'model_chain'       => $gemini->modelChain($gemini->resolveModel()),
+            'models_discovered_at' => $gemini->lastDiscoveryAt(),
+            'model_unavailable' => (object) $gemini->unavailableModels(array_unique(array_merge(
+                array_keys($models), GeminiClient::FALLBACK_MODELS
+            ))),
         ]);
     }
 

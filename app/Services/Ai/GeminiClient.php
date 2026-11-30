@@ -102,7 +102,8 @@ class GeminiClient
     private const MODEL_TESTS_KEY = 'ai_assistant:model_tests:v1';
 
     /**
-     * Hasil Tes Koneksi terakhir per model (disimpan 7 hari), agar admin tahu model mana yang sudah terbukti.
+     * Hasil Tes Koneksi terakhir per model (disimpan permanen, karena juga menjadi daftar model cadangan untuk
+     * pergantian otomatis), agar admin tahu model mana yang sudah terbukti.
      * Model yang belum pernah dites tidak ada di daftar ini ("belum dites").
      *
      * @return array<string, array{status:string, http_code:int, at:string}>  status: ok | quota | failed
@@ -116,7 +117,9 @@ class GeminiClient
     {
         $all = $this->testStatuses();
         $all[$model] = ['status' => $status, 'http_code' => $httpCode, 'at' => now()->toIso8601String()];
-        Cache::put(self::MODEL_TESTS_KEY, $all, 7 * 86400);
+        // Permanen: bila kedaluwarsa, model cadangan hasil tes akan hilang diam-diam dari pergantian otomatis.
+        // Model yang kemudian dipensiunkan Google tetap aman: 404 membuatnya otomatis dilewati.
+        Cache::forever(self::MODEL_TESTS_KEY, $all);
     }
 
     /**
@@ -148,6 +151,7 @@ class GeminiClient
 
         if ($res->ok()) {
             $this->rememberTest($model, 'ok', 200);
+            Cache::forget(self::UNAVAILABLE_KEY . $model); // terbukti bisa dipakai lagi: jangan dilewati
 
             return ['ok' => true, 'http_code' => 200, 'status' => 'ok', 'message' => 'Model berfungsi dan merespons dengan baik.', 'latency_ms' => $ms];
         }
@@ -161,8 +165,13 @@ class GeminiClient
             default => 'Google mengembalikan kesalahan.',
         };
 
-        // 429 = kuota/laju habis (model sendiri bisa saja sehat): dibedakan dari kegagalan sungguhan (404/400/403, dst.)
-        $status = $res->status() === 429 ? 'quota' : 'failed';
+        // 429 = kuota/laju habis (model sendiri bisa saja sehat): dibedakan dari kegagalan sungguhan (404/400/403, dst.).
+        // Kecuali "limit: 0": model ini memang tidak punya kuota gratis untuk API key ini, jadi tidak layak jadi cadangan.
+        $noFreeQuota = $res->status() === 429 && preg_match('/limit:\s*0\b/', $detail . ' ' . $res->body());
+        if ($noFreeQuota) {
+            $reason = 'Model ini tidak memiliki kuota gratis untuk API key ini.';
+        }
+        $status = $res->status() === 429 && !$noFreeQuota ? 'quota' : 'failed';
         $this->rememberTest($model, $status, $res->status());
 
         return ['ok' => false, 'http_code' => $res->status(), 'status' => $status, 'message' => $reason . ($detail !== '' ? ' (' . mb_substr($detail, 0, 140) . ')' : ''), 'latency_ms' => $ms];
@@ -189,15 +198,141 @@ class GeminiClient
             ],
         ];
 
+        return $this->adaptPayload($payload, $model);
+    }
+
+    /**
+     * Sesuaikan konfigurasi generasi dengan jenis model (dipakai juga saat beralih ke model cadangan).
+     */
+    public function adaptPayload(array $payload, string $model): array
+    {
+        $config = $payload['generationConfig'] ?? [];
+        unset($config['thinkingConfig']);
+        $config['maxOutputTokens'] = (int) $this->settings->all()['max_output_tokens'];
+
         if (str_contains($model, 'flash')) {
             // Chatbot layanan informasi tidak membutuhkan "thinking"; matikan agar cepat & hemat token.
-            $payload['generationConfig']['thinkingConfig'] = ['thinkingBudget' => 0];
+            $config['thinkingConfig'] = ['thinkingBudget' => 0];
         } elseif (str_contains($model, 'pro')) {
             // Model Pro selalu "berpikir" dan token-nya ikut batas output: beri ruang minimal agar jawaban tidak terpotong.
-            $payload['generationConfig']['maxOutputTokens'] = max($payload['generationConfig']['maxOutputTokens'], 4096);
+            $config['maxOutputTokens'] = max($config['maxOutputTokens'], 4096);
         }
+        $payload['generationConfig'] = $config;
 
         return $payload;
+    }
+
+    /** Model cadangan bawaan (tersedia di tier gratis) bila model pilihan admin tidak bisa dipakai. */
+    public const FALLBACK_MODELS = [self::DEFAULT_MODEL, 'gemini-2.5-flash-lite'];
+
+    /** Batas model yang dicoba per pertanyaan agar pengguna tidak menunggu terlalu lama. */
+    public const MAX_MODEL_ATTEMPTS = 3;
+
+    private const UNAVAILABLE_KEY = 'ai_assistant:model_unavailable:';
+
+    /**
+     * Urutan model yang dicoba: model pilihan admin, lalu model yang lulus Tes Koneksi (Flash didahulukan,
+     * Pro terakhir karena kuota gratisnya kecil dan lambat), lalu cadangan bawaan. Model yang sedang
+     * ditandai habis kuota/tidak tersedia dilewati sampai masa tunggunya selesai.
+     *
+     * @return list<string>
+     */
+    public function modelChain(string $primary): array
+    {
+        // "quota" juga ikut: model terbukti ada untuk API key ini, hanya kuotanya sempat habis saat dites.
+        $tested = array_keys(array_filter($this->testStatuses(), fn ($t) => in_array($t['status'] ?? '', ['ok', 'quota'], true)));
+        usort($tested, fn ($a, $b) => (int) str_contains($a, 'pro') <=> (int) str_contains($b, 'pro'));
+
+        $chain = array_values(array_unique(array_merge([$primary], $tested, self::FALLBACK_MODELS)));
+        $chain = array_values(array_filter($chain, fn ($m) => !$this->isUnavailable($m)));
+
+        return array_slice($chain, 0, self::MAX_MODEL_ATTEMPTS);
+    }
+
+    /**
+     * Penemuan model otomatis (dijadwalkan harian): tes setiap model teks yang ditawarkan Google untuk API key ini,
+     * sehingga model yang bisa dipakai langsung masuk daftar cadangan tanpa admin menekan Tes Koneksi.
+     * Satu permintaan kecil per model per hari. Model yang sedang ditandai habis kuota dilewati (tidak membuang kuota).
+     *
+     * @return array<string, string>  model => ok | quota | failed | skipped
+     */
+    public function discoverModels(?callable $pause = null): array
+    {
+        if (!config('services.gemini.api_key')) {
+            return [];
+        }
+
+        self::flushModelsCache(); // ambil daftar terbaru dari Google (model baru/pensiun)
+        $pause ??= fn () => usleep(1_500_000); // jeda agar tidak menabrak batas per menit
+
+        $out = [];
+        foreach (array_keys($this->availableModels()) as $i => $model) {
+            if ($this->isUnavailable($model)) {
+                $out[$model] = 'skipped';
+                continue;
+            }
+            if ($i > 0) {
+                $pause();
+            }
+            $out[$model] = $this->testModel($model)['status'] ?? 'failed';
+        }
+
+        // Model yang tidak lagi ditawarkan Google dibuang dari hasil tes (agar tidak dicoba sebagai cadangan).
+        // Hanya bila daftar dari Google berhasil diambil; daftar cadangan statis tidak boleh menghapus hasil tes.
+        if (!Cache::has(self::MODELS_FAILED_KEY)) {
+            $all = array_intersect_key($this->testStatuses(), $this->availableModels() + array_flip(self::FALLBACK_MODELS));
+            Cache::forever(self::MODEL_TESTS_KEY, $all);
+        }
+        Cache::forever(self::DISCOVERED_AT_KEY, now()->toIso8601String());
+
+        return $out;
+    }
+
+    private const DISCOVERED_AT_KEY = 'ai_assistant:models_discovered_at';
+
+    public function lastDiscoveryAt(): ?string
+    {
+        return Cache::get(self::DISCOVERED_AT_KEY);
+    }
+
+    public function isUnavailable(string $model): bool
+    {
+        return Cache::has(self::UNAVAILABLE_KEY . $model);
+    }
+
+    /**
+     * Tandai model sementara tidak dipakai. Kuota harian (429 "PerDay") ditunggu sampai Google mereset kuota
+     * (tengah malam waktu Pasifik ≈ 14.00/15.00 WIB); batas per menit cukup ditunggu 1 menit; model yang
+     * tidak tersedia untuk API key ini (404) dicoba lagi 6 jam kemudian.
+     */
+    public function markUnavailable(string $model, int $httpCode, string $errorBody = ''): void
+    {
+        if ($httpCode === 429) {
+            $until = str_contains($errorBody, 'PerDay')
+                ? now('America/Los_Angeles')->addDay()->startOfDay()
+                : now()->addMinute();
+        } else {
+            $until = now()->addHours(6);
+        }
+
+        Cache::put(self::UNAVAILABLE_KEY . $model, ['http_code' => $httpCode, 'until' => $until->toIso8601String()], $until);
+    }
+
+    /**
+     * Model yang sedang dilewati otomatis (untuk ditampilkan di halaman admin).
+     *
+     * @return array<string, array{http_code:int, until:string}>
+     */
+    public function unavailableModels(array $models): array
+    {
+        $out = [];
+        foreach ($models as $m) {
+            if ($info = Cache::get(self::UNAVAILABLE_KEY . $m)) {
+                $out[$m] = $info;
+            }
+        }
+
+        return $out;
     }
 
     /**

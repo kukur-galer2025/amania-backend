@@ -23,7 +23,26 @@ Artisan::command('ai:prune-logs', function () {
     $this->info("Log chatbot lebih dari {$days} hari dihapus: {$deleted} baris.");
 })->purpose('Hapus log percakapan chatbot yang melewati masa retensi');
 
+// Cari & tes semua model Gemini yang ditawarkan Google untuk API key ini; yang bisa dipakai otomatis menjadi
+// model cadangan saat kuota model utama habis (tanpa admin menekan Tes Koneksi satu per satu).
+Artisan::command('ai:discover-models', function (\App\Services\Ai\GeminiClient $gemini) {
+    $result = $gemini->discoverModels();
+    if (!$result) {
+        $this->warn('GEMINI_API_KEY belum diatur; tidak ada model yang dites.');
+        return;
+    }
+    foreach ($result as $model => $status) {
+        $this->line(str_pad($model, 40) . match ($status) {
+            'ok' => 'OK - bisa dipakai', 'quota' => 'KUOTA HABIS - tetap jadi cadangan',
+            'skipped' => 'DILEWATI - sedang habis kuota', default => 'GAGAL - tidak dipakai',
+        });
+    }
+    $this->info('Urutan pergantian saat ini: ' . implode(' -> ', $gemini->modelChain($gemini->resolveModel())));
+})->purpose('Cari dan tes otomatis model Gemini yang bisa menjadi cadangan');
+
 // Membutuhkan cron server: * * * * * php /path/to/artisan schedule:run
 Schedule::command('ai:prune-logs')->daily();
 // Indeks vektor retriever semantik: hanya potongan yang berubah yang di-embed ulang (murah bila tidak ada perubahan).
 Schedule::command('ai:index-embeddings')->everyTenMinutes()->withoutOverlapping();
+// Setelah kuota harian Google direset (± 14.00/15.00 WIB), agar tes tidak gagal karena kuota hari sebelumnya.
+Schedule::command('ai:discover-models')->dailyAt('16:00')->timezone('Asia/Jakarta')->withoutOverlapping();
