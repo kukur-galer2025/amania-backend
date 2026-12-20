@@ -10,6 +10,9 @@ use Illuminate\Support\Facades\Log;
 
 class EventController extends Controller
 {
+    /** Kolom yang hanya boleh dilihat peserta terdaftar (lewat /my-events), bukan katalog publik. */
+    private const PRIVATE_EVENT_FIELDS = ['join_link', 'join_instructions', 'certificate_link', 'recording_link'];
+
     /**
      * Menampilkan daftar semua event (Katalog)
      */
@@ -18,7 +21,7 @@ class EventController extends Controller
         try {
             $search = $request->query('search');
 
-            $query = Event::with('organizer')->latest();
+            $query = Event::with('organizer:id,name,avatar,role,bio')->latest();
 
             // 🔥 LOGIKA PENCARIAN BERDASARKAN QUERY 🔥
             if ($search) {
@@ -35,7 +38,8 @@ class EventController extends Controller
                 $query->where('end_time', '>=', now());
             }
 
-            $events = $query->get();
+            // Katalog publik: jangan kirim link akses yang hanya untuk peserta terdaftar.
+            $events = $query->get()->makeHidden(self::PRIVATE_EVENT_FIELDS);
 
             return response()->json([
                 'success' => true,
@@ -58,7 +62,7 @@ class EventController extends Controller
     public function show(Request $request, $slug)
     {
         try {
-            $event = Event::with(['materials', 'speakers', 'bankAccounts', 'organizer'])
+            $event = Event::with(['materials', 'speakers', 'bankAccounts', 'organizer:id,name,avatar,role,bio'])
                 ->where(function ($q) use ($slug) {
                     $q->where('slug', $slug)->orWhere('id', $slug);
                 })
@@ -84,14 +88,13 @@ class EventController extends Controller
             }
 
             // 🔥 LOGIKA KEAMANAN KATALOG PUBLIK 🔥
-            $event->join_link = null;
-            $event->join_instructions = null;
-            $event->certificate_link = null;
+            $event->makeHidden(self::PRIVATE_EVENT_FIELDS);
 
             // Kunci paksa semua materi (Hanya terlihat judul materi saja)
             $event->materials->transform(function ($material) {
                 $material->link = null;
                 $material->file_path = null;
+                $material->video_path = null;
                 $material->is_locked = true; 
                 return $material;
             });

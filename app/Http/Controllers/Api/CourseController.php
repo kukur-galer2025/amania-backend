@@ -19,7 +19,7 @@ class CourseController extends Controller
     public function index()
     {
         $courses = Course::where('is_published', true)
-            ->with(['category', 'instructor'])
+            ->with(['category', 'instructor:id,name,avatar,role,bio'])
             ->withCount(['sections', 'reviews'])
             ->withAvg('reviews', 'rating')
             ->get()
@@ -50,7 +50,7 @@ class CourseController extends Controller
             $q->where('slug', $slug)->orWhere('id', $slug);
         })
             ->where('is_published', true)
-            ->with(['category', 'instructor', 'sections.lessons', 'reviews.user'])
+            ->with(['category', 'instructor:id,name,avatar,role,bio', 'sections.lessons', 'reviews.user:id,name,avatar'])
             ->withCount('reviews')
             ->withAvg('reviews', 'rating')
             ->firstOrFail();
@@ -74,6 +74,18 @@ class CourseController extends Controller
             $course->user_review = CourseReview::where('user_id', $user->id)
                 ->where('course_id', $course->id)
                 ->first();
+        }
+
+        // Belum terdaftar: isi materi non-preview tidak boleh ikut terkirim
+        // (halaman katalog hanya butuh judul, durasi, dan status preview).
+        if (!$course->is_enrolled) {
+            foreach ($course->sections as $section) {
+                foreach ($section->lessons as $lesson) {
+                    if (!$lesson->is_preview) {
+                        $lesson->makeHidden(['youtube_url', 'video_path', 'video_disk', 'text_content', 'file_path', 'file_name']);
+                    }
+                }
+            }
         }
 
         return response()->json(['success' => true, 'data' => $course]);
@@ -410,7 +422,7 @@ class CourseController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Review berhasil disimpan!',
-            'data'    => $review->load('user'),
+            'data'    => $review->load('user:id,name,avatar'),
         ]);
     }
 
@@ -422,7 +434,7 @@ class CourseController extends Controller
         $course = Course::where('slug', $slug)->firstOrFail();
 
         $reviews = CourseReview::where('course_id', $course->id)
-            ->with('user')
+            ->with('user:id,name,avatar')
             ->latest()
             ->get();
 

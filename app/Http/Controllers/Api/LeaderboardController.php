@@ -28,7 +28,7 @@ class LeaderboardController extends Controller
         };
 
         // Query Dasar (Ambil total event, e-product & kursus online)
-        $leadersQuery = User::select(['users.id', 'users.name', 'users.email', 'users.avatar'])
+        $leadersQuery = User::select(['users.id', 'users.name', 'users.avatar'])
             ->withCount(['registrations' => $filterEvent])
             ->addSelect([
                 'e_products_count' => EProductPurchase::selectRaw('count(*)')

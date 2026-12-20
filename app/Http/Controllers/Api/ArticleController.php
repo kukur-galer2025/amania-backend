@@ -15,7 +15,7 @@ class ArticleController extends Controller
     public function index()
     {
         // Menarik data artikel beserta kategori dan penulis (Organizer/Admin)
-        $articles = Article::with(['category', 'author'])
+        $articles = Article::with(['category', 'author:id,name,avatar,role,bio'])
             ->where('is_published', 1)
             ->latest()
             ->get();
@@ -31,7 +31,7 @@ class ArticleController extends Controller
      */
     public function show($slug)
     {
-        $article = Article::with(['category', 'author'])
+        $article = Article::with(['category', 'author:id,name,avatar,role,bio'])
             ->where('slug', $slug)
             ->where('is_published', 1)
             ->first();
