@@ -16,6 +16,7 @@ use App\Helpers\ImageHelper;
 use App\Models\Voucher;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use App\Services\AdminTransactionNotifier;
 
 class EProductCheckoutController extends Controller
 {
@@ -172,6 +173,7 @@ class EProductCheckoutController extends Controller
                 }
 
                 DB::commit();
+                $this->notifyEProduct($user, $purchase, $itemsToSave);
                 return response()->json([
                     'success'  => true,
                     'message'  => 'Produk gratis berhasil diklaim!',
@@ -193,6 +195,8 @@ class EProductCheckoutController extends Controller
                 'reference'        => $merchantRef, 
                 'user_id'          => $user->id,
                 'amount'           => $totalAmount,
+                'voucher_code'     => $voucherCode,
+                'discount_amount'  => $discountAmount,
                 'payment_method'   => 'MANUAL_QRIS', 
                 'payment_proof'    => $paymentPath,
                 'status'           => 'PAID', // 🔥 AUTO-APPROVE: Langsung PAID, Admin cek mutasi belakangan
@@ -211,6 +215,7 @@ class EProductCheckoutController extends Controller
             }
             
             DB::commit();
+            $this->notifyEProduct($user, $purchase, $itemsToSave);
 
             return response()->json([
                 'success'      => true,
@@ -289,7 +294,7 @@ class EProductCheckoutController extends Controller
         try {
             // JIKA GRATIS
             if ($totalAmount == 0) {
-                CourseEnrollment::create([
+                $enrollment = CourseEnrollment::create([
                     'reference'       => $merchantRef,
                     'user_id'         => $user->id,
                     'course_id'       => $course->id,
@@ -301,6 +306,7 @@ class EProductCheckoutController extends Controller
                 ]);
 
                 DB::commit();
+                $this->notifyCourse($user, $course, $enrollment);
                 return response()->json([
                     'success' => true,
                     'message' => 'Kursus gratis berhasil diklaim!',
@@ -318,7 +324,7 @@ class EProductCheckoutController extends Controller
 
             $paymentPath = ImageHelper::compressAndStore($request->file('payment_proof'), 'payments', 1200, 1600, 80);
 
-            CourseEnrollment::create([
+            $enrollment = CourseEnrollment::create([
                 'reference'        => $merchantRef,
                 'user_id'          => $user->id,
                 'course_id'        => $course->id,
@@ -331,6 +337,7 @@ class EProductCheckoutController extends Controller
             ]);
 
             DB::commit();
+            $this->notifyCourse($user, $course, $enrollment);
             return response()->json([
                 'success'      => true,
                 'message'      => 'Pembayaran berhasil! Akses kursus Anda telah aktif.',
@@ -421,6 +428,45 @@ class EProductCheckoutController extends Controller
             'success' => true,
             'message' => 'Bukti berhasil diunggah ulang! Akses kursus Anda telah aktif kembali.',
             'data' => $transaction
+        ]);
+    }
+
+    /** Kirim ringkasan pembelian e-produk ke email admin. */
+    private function notifyEProduct($user, EProductPurchase $purchase, array $itemsToSave): void
+    {
+        $titles = EProduct::whereIn('id', array_column($itemsToSave, 'id'))->pluck('title', 'id');
+        AdminTransactionNotifier::send([
+            'type'           => 'Pembelian E-Produk',
+            'reference'      => $purchase->reference,
+            'customer_name'  => $user->name,
+            'customer_email' => $user->email,
+            'items'          => array_map(fn ($i) => ['name' => $titles[$i['id']] ?? ('Produk #' . $i['id']), 'price' => (int) $i['price']], $itemsToSave),
+            'amount'         => $purchase->amount,
+            'discount'       => $purchase->discount_amount ?? 0,
+            'voucher'        => $purchase->voucher_code,
+            'method'         => $purchase->payment_method === 'FREE_CLAIM' ? 'Klaim gratis' : 'QRIS (bukti diunggah)',
+            'status'         => 'Lunas · akses aktif',
+            'proof_path'     => $purchase->payment_proof,
+            'admin_url'      => '/admin/e-product-transactions',
+        ]);
+    }
+
+    /** Kirim ringkasan pembelian kursus ke email admin. */
+    private function notifyCourse($user, Course $course, CourseEnrollment $enrollment): void
+    {
+        AdminTransactionNotifier::send([
+            'type'           => 'Pembelian Kursus',
+            'reference'      => $enrollment->reference,
+            'customer_name'  => $user->name,
+            'customer_email' => $user->email,
+            'items'          => [['name' => $course->title, 'price' => (int) $course->price]],
+            'amount'         => $enrollment->amount,
+            'discount'       => $enrollment->discount_amount ?? 0,
+            'voucher'        => $enrollment->voucher_code,
+            'method'         => $enrollment->payment_method === 'FREE_CLAIM' ? 'Klaim gratis' : 'QRIS (bukti diunggah)',
+            'status'         => 'Lunas · akses aktif',
+            'proof_path'     => $enrollment->payment_proof,
+            'admin_url'      => '/admin/course-transactions',
         ]);
     }
 }

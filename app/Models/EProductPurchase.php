@@ -17,6 +17,8 @@ class EProductPurchase extends Model
         'user_id',
         // 'e_product_id', -> 🔥 SUDAH DIHAPUS, AMAN UNTUK APRIORI
         'amount',
+        'voucher_code',
+        'discount_amount',
         'checkout_url',
         'payment_method', 
         'payment_proof',

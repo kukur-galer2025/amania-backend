@@ -151,6 +151,21 @@ class RegistrationController extends Controller
             'discount_amount' => $discountAmount,
         ]);
 
+        \App\Services\AdminTransactionNotifier::send([
+            'type'           => $priceToPay > 0 ? 'Pendaftaran Event (Berbayar)' : 'Pendaftaran Event (Gratis)',
+            'reference'      => $ticketCode,
+            'customer_name'  => $user->name,
+            'customer_email' => $user->email,
+            'items'          => [['name' => $event->title . ' · Tiket ' . ($request->tier === 'premium' ? 'Premium' : 'Basic'), 'price' => $priceToPay + $discountAmount]],
+            'amount'         => $priceToPay,
+            'discount'       => $discountAmount,
+            'voucher'        => $voucherCode,
+            'method'         => $priceToPay > 0 ? 'QRIS (bukti diunggah)' : 'Gratis',
+            'status'         => 'Terverifikasi otomatis',
+            'proof_path'     => $paymentPath,
+            'admin_url'      => '/admin/registrations',
+        ]);
+
         // 🔥 TRIGGER NOTIFIKASI KE ADMIN 🔥
         $admins = User::where('role', 'admin')->get();
         if ($admins->count() > 0) {
@@ -195,6 +210,22 @@ class RegistrationController extends Controller
             'payment_proof' => $paymentPath,
             'status' => 'verified', // 🔥 AUTO-APPROVE: Langsung verified
             'rejection_reason' => null
+        ]);
+
+        $registration->loadMissing('event');
+        \App\Services\AdminTransactionNotifier::send([
+            'type'           => 'Unggah Ulang Bukti Bayar Event',
+            'reference'      => $registration->ticket_code,
+            'customer_name'  => $user->name,
+            'customer_email' => $user->email,
+            'items'          => [['name' => ($registration->event->title ?? 'Event') . ' · Tiket ' . (in_array($registration->tier, ['premium', 'vip']) ? 'Premium' : 'Basic'), 'price' => (int) $registration->total_amount]],
+            'amount'         => $registration->total_amount,
+            'discount'       => $registration->discount_amount ?? 0,
+            'voucher'        => $registration->voucher_code,
+            'method'         => 'QRIS (bukti diunggah ulang)',
+            'status'         => 'Terverifikasi otomatis',
+            'proof_path'     => $paymentPath,
+            'admin_url'      => '/admin/registrations',
         ]);
 
         $admins = User::where('role', 'admin')->get();

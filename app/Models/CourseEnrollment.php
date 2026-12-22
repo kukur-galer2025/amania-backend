@@ -13,6 +13,8 @@ class CourseEnrollment extends Model
         'user_id',
         'course_id',
         'amount',
+        'voucher_code',
+        'discount_amount',
         'checkout_url',
         'payment_method',
         'payment_proof',

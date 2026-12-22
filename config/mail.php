@@ -49,6 +49,19 @@ return [
             'local_domain' => env('MAIL_EHLO_DOMAIN', parse_url((string) env('APP_URL', 'http://localhost'), PHP_URL_HOST)),
         ],
 
+        // Khusus email notifikasi transaksi ke admin (mis. Gmail + App Password).
+        // Bila ADMIN_MAIL_HOST kosong, notifikasi memakai mailer bawaan.
+        'admin' => [
+            'transport' => 'smtp',
+            'scheme' => env('ADMIN_MAIL_SCHEME', 'smtps'),
+            'host' => env('ADMIN_MAIL_HOST', 'smtp.gmail.com'),
+            'port' => env('ADMIN_MAIL_PORT', 465),
+            'username' => env('ADMIN_MAIL_USERNAME'),
+            'password' => env('ADMIN_MAIL_PASSWORD'),
+            'timeout' => 20,
+            'local_domain' => env('MAIL_EHLO_DOMAIN', parse_url((string) env('APP_URL', 'http://localhost'), PHP_URL_HOST)),
+        ],
+
         'ses' => [
             'transport' => 'ses',
         ],
@@ -113,6 +126,15 @@ return [
     'from' => [
         'address' => env('MAIL_FROM_ADDRESS', 'hello@example.com'),
         'name' => env('MAIL_FROM_NAME', env('APP_NAME', 'Laravel')),
+    ],
+
+
+    /*
+    | Penerima email notifikasi transaksi (pisahkan dengan koma).
+    */
+    'admin_notify' => [
+        'to' => array_values(array_filter(array_map('trim', explode(',', (string) env('ADMIN_NOTIFY_EMAIL', ''))))),
+        'from' => env('ADMIN_MAIL_USERNAME'),
     ],
 
 ];
