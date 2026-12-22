@@ -19,6 +19,7 @@ class ArticleController extends Controller
             ->where('is_published', 1)
             ->latest()
             ->get();
+        \App\Services\Recommend\Popularity::attach($articles, 'article');
 
         return response()->json([
             'success' => true,
@@ -42,6 +43,8 @@ class ArticleController extends Controller
                 'message' => 'Artikel tidak ditemukan atau belum dipublikasikan'
             ], 404);
         }
+
+        \App\Services\Recommend\Popularity::recordView('article', $article->id, request());
 
         // Karena sudah ada $casts di model, $article->tags otomatis sudah jadi array
         return response()->json([

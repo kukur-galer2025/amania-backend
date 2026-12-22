@@ -37,6 +37,7 @@ class CourseController extends Controller
                 unset($course->sections);
                 return $course;
             });
+        \App\Services\Recommend\Popularity::attach($courses, 'course');
 
         return response()->json(['success' => true, 'data' => $courses]);
     }
@@ -87,6 +88,8 @@ class CourseController extends Controller
                 }
             }
         }
+
+        \App\Services\Recommend\Popularity::recordView('course', $course->id, $request);
 
         return response()->json(['success' => true, 'data' => $course]);
     }

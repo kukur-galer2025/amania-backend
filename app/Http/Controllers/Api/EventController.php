@@ -23,14 +23,11 @@ class EventController extends Controller
 
             $query = Event::with('organizer:id,name,avatar,role,bio')->latest();
 
-            // 🔥 LOGIKA PENCARIAN BERDASARKAN QUERY 🔥
+            // Pencarian tahan salah ketik (judul, penyelenggara, isi); hasil diurutkan menurut relevansi.
+            $matchedIds = null;
             if ($search) {
-                $query->where(function($q) use ($search) {
-                    $q->where('title', 'like', '%' . $search . '%')
-                      ->orWhereHas('organizer', function ($orgQ) use ($search) {
-                          $orgQ->where('name', 'like', '%' . $search . '%');
-                      });
-                });
+                $matchedIds = app(\App\Services\Search\FuzzySearch::class)->ids((string) $search, 'event', 200);
+                $query->whereIn('id', $matchedIds ?: [0]);
             }
 
             // 🔥 LOGIKA FILTER EVENT SEDANG BERJALAN / AKAN DATANG 🔥
@@ -40,6 +37,11 @@ class EventController extends Controller
 
             // Katalog publik: jangan kirim link akses yang hanya untuk peserta terdaftar.
             $events = $query->get()->makeHidden(self::PRIVATE_EVENT_FIELDS);
+            if ($matchedIds) {
+                $rank = array_flip($matchedIds);
+                $events = $events->sortBy(fn ($e) => $rank[$e->id] ?? PHP_INT_MAX)->values();
+            }
+            \App\Services\Recommend\Popularity::attach($events, 'event');
 
             return response()->json([
                 'success' => true,
@@ -98,6 +100,8 @@ class EventController extends Controller
                 $material->is_locked = true; 
                 return $material;
             });
+
+            \App\Services\Recommend\Popularity::recordView('event', $event->id, $request);
 
             return response()->json([
                 'success' => true,

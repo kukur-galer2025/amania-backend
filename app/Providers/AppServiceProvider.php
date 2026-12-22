@@ -28,5 +28,11 @@ class AppServiceProvider extends ServiceProvider
 
             return Limit::perMinute(max(1, $perMinute))->by($request->ip());
         });
+
+        // Katalog untuk pencarian & rekomendasi disimpan sebentar di cache: segarkan saat konten berubah.
+        foreach ([\App\Models\EProduct::class, \App\Models\Course::class, \App\Models\Event::class, \App\Models\Article::class] as $model) {
+            $model::saved(fn () => \App\Services\Recommend\Catalog::forget());
+            $model::deleted(fn () => \App\Services\Recommend\Catalog::forget());
+        }
     }
 }

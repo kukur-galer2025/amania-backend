@@ -42,6 +42,8 @@ class EProductController extends Controller
             });
         }
 
+        \App\Services\Recommend\Popularity::attach($products, 'eproduct');
+
         return response()->json([
             'success' => true,
             'data' => $products
@@ -76,6 +78,8 @@ class EProductController extends Controller
         } else {
             $product->is_purchased = false;
         }
+
+        \App\Services\Recommend\Popularity::recordView('eproduct', $product->id, request());
 
         return response()->json([
             'success' => true,

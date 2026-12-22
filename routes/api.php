@@ -78,6 +78,11 @@ Route::get('/articles/{slug}', [ArticleController::class, 'show']);
 Route::get('/leaderboard', [LeaderboardController::class, 'index']);
 Route::get('/advertisements', [AdvertisementController::class, 'index']);
 Route::get('/global-search', [GlobalSearchController::class, 'search']);
+// Rekomendasi (Apriori + kemiripan konten + popularitas) & pengingat kursus
+Route::get('/recommendations', [\App\Http\Controllers\Api\RecommendationController::class, 'forItem'])->middleware('throttle:120,1');
+Route::get('/trending', [\App\Http\Controllers\Api\RecommendationController::class, 'trending'])->middleware('throttle:120,1');
+Route::get('/reminders/unsubscribe/{user}', [\App\Http\Controllers\Api\CourseReminderController::class, 'unsubscribe'])
+    ->whereNumber('user')->middleware('signed')->name('reminders.unsubscribe');
 Route::get('/vouchers/available', [VoucherController::class, 'available']);
 Route::post('/vouchers/validate', [VoucherController::class, 'validate']);
 
@@ -159,6 +164,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/cart', [CartController::class, 'index']);
     Route::post('/cart', [CartController::class, 'store']);
     Route::delete('/cart/{id}', [CartController::class, 'destroy']); // 🔥 RUTE DELETE DITAMBAHKAN 🔥
+    Route::get('/recommendations/cart', [\App\Http\Controllers\Api\RecommendationController::class, 'forCart']);
 
     Route::get('/checkout/payment-channels', [EProductCheckoutController::class, 'getPaymentChannels']);
     Route::post('/checkout/e-product', [EProductCheckoutController::class, 'purchaseEProduct']);
@@ -311,6 +317,11 @@ Route::middleware(['auth:sanctum', 'role:superadmin|creator'])->prefix('admin')-
 Route::middleware(['auth:sanctum', 'role:superadmin'])->prefix('admin')->group(function () {
 
     // AI ASSISTANT: basis pengetahuan & statistik chatbot
+    // Rekomendasi & bundling (Apriori), popularitas, statistik pengingat kursus
+    Route::get('/recommendations', [\App\Http\Controllers\Api\RecommendationController::class, 'adminOverview']);
+    Route::post('/recommendations/rebuild', [\App\Http\Controllers\Api\RecommendationController::class, 'adminRebuild'])
+        ->middleware('throttle:6,1');
+
     Route::get('/ai/knowledge', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'knowledgeIndex']);
     Route::post('/ai/knowledge', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'knowledgeStore']);
     Route::put('/ai/knowledge/{id}', [\App\Http\Controllers\Api\Admin\AiAssistantController::class, 'knowledgeUpdate']);

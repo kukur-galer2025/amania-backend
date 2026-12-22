@@ -3,84 +3,51 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\Event;
-use App\Models\Article;
-use App\Models\EProduct; // 🔥 Wajib Import Model EProduct
+use App\Services\Search\FuzzySearch;
 use Illuminate\Http\Request;
 
 class GlobalSearchController extends Controller
 {
     /**
-     * Mencari Event, Artikel, dan E-Produk berdasarkan kata kunci (q)
+     * Pencarian global tahan salah ketik: event, kursus, e-produk, dan artikel.
+     * Bila ada kata yang dikoreksi, `suggestion` berisi saran ejaan ("Mungkin maksud Anda …").
      */
-    public function search(Request $request)
+    public function search(Request $request, FuzzySearch $search)
     {
-        $query = $request->get('q');
-        
-        // 1. Jika query kosong
-        if (empty($query)) {
+        $query = trim(mb_substr((string) $request->get('q', ''), 0, 100));
+
+        if ($query === '') {
             return response()->json([
-                'success' => true,
-                'events' => [],
-                'articles' => [],
-                'eproducts' => [] // Tambahan array kosong
-            ], 200);
+                'success' => true, 'events' => [], 'courses' => [], 'articles' => [], 'eproducts' => [],
+                'suggestion' => null, 'total' => 0,
+            ]);
         }
 
-        // 2. Cari di tabel EVENTS (Katalog Program/Webinar)
-        $events = Event::select('id', 'title', 'slug', 'image', 'start_time', 'venue')
-                        ->where('title', 'like', "%{$query}%")
-                        ->limit(5)
-                        ->get()
-                        ->map(function ($event) {
-                            $event->type = 'event'; 
-                            // 🔥 PERBAIKAN: Menggunakan Dynamic Routing Next.js
-                            $event->link = "/events/{$event->slug}"; 
-                            return $event;
-                        });
+        $result = $search->search($query, null, 5);
+        $shape = fn (array $c) => [
+            'id' => $c['id'],
+            'type' => $c['type'],
+            'title' => $c['title'],
+            'slug' => $c['slug'],
+            'link' => $c['link'],
+            'image' => $c['image'] ?? null,
+            'start_time' => $c['start_time'] ?? null,
+            'available' => $c['available'] ?? true,
+            'author_name' => $c['author'] ?? 'Amania',
+            'category' => $c['category'] ?? null,
+            'price' => $c['price'] ?? 0,
+            'formatted_price' => ($c['price'] ?? 0) > 0 ? 'Rp ' . number_format($c['price'], 0, ',', '.') : 'Gratis',
+        ];
 
-        // 3. Cari di tabel ARTICLES (Berita/Jurnal)
-        $articles = Article::with('author:id,name') 
-                            ->select('id', 'title', 'slug', 'image', 'created_at', 'user_id')
-                            ->where('title', 'like', "%{$query}%")
-                            ->limit(5)
-                            ->get()
-                            ->map(function ($article) {
-                                $article->type = 'article';
-                                // 🔥 PERBAIKAN: Menggunakan Dynamic Routing Next.js
-                                $article->link = "/articles/{$article->slug}";
-                                
-                                $article->author_name = $article->author->name ?? 'Amania Team';
-                                unset($article->author); 
-                                return $article;
-                            });
-
-        // 4. 🔥 TAMBAHAN: Cari di tabel E-PRODUCTS (Katalog Digital) 🔥
-        $eProducts = EProduct::with('author:id,name')
-                             ->select('id', 'title', 'slug', 'cover_image as image', 'price', 'user_id')
-                             ->where('is_published', true) // Pastikan hanya yg di-publish yg muncul
-                             ->where('title', 'like', "%{$query}%")
-                             ->limit(5)
-                             ->get()
-                             ->map(function ($product) {
-                                 $product->type = 'eproduct';
-                                 $product->link = "/e-products/{$product->slug}";
-                                 $product->author_name = $product->author->name ?? 'Amania Official';
-                                 
-                                 // Format harga untuk ditampilkan di dropdown search
-                                 $product->formatted_price = $product->price == 0 ? 'Gratis' : 'Rp ' . number_format($product->price, 0, ',', '.');
-                                 
-                                 unset($product->author);
-                                 return $product;
-                             });
-
-        // 5. Response JSON Lengkap
         return response()->json([
             'success' => true,
             'message' => 'Pencarian global berhasil',
-            'events' => $events,
-            'articles' => $articles,
-            'eproducts' => $eProducts // Kembalikan data e-produk
-        ], 200);
+            'events' => array_map($shape, $result['results']['event']),
+            'courses' => array_map($shape, $result['results']['course']),
+            'articles' => array_map($shape, $result['results']['article']),
+            'eproducts' => array_map($shape, $result['results']['eproduct']),
+            'suggestion' => $result['suggestion'],
+            'total' => $result['total'],
+        ]);
     }
 }

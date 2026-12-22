@@ -46,3 +46,7 @@ Schedule::command('ai:prune-logs')->daily();
 Schedule::command('ai:index-embeddings')->everyTenMinutes()->withoutOverlapping();
 // Setelah kuota harian Google direset (± 14.00/15.00 WIB), agar tes tidak gagal karena kuota hari sebelumnya.
 Schedule::command('ai:discover-models')->dailyAt('16:00')->timezone('Asia/Jakarta')->withoutOverlapping();
+// Rekomendasi "Sering dibeli bersama" (Apriori) + skor popularitas berpeluruhan waktu.
+Schedule::command('recommend:build')->hourly()->withoutOverlapping();
+// Pengingat kursus terbengkalai (tahap 3/10/30 hari tidak aktif).
+Schedule::command('courses:remind-inactive')->dailyAt('09:00')->timezone('Asia/Jakarta')->withoutOverlapping();
