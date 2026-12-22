@@ -70,12 +70,7 @@ class ArticleController extends Controller
             $imagePath = ImageHelper::compressAndStore($request->file('image'), 'articles', 1200, 900, 80);
         }
 
-        $tags = $request->tags;
-        if (is_string($tags) && trim($tags) !== '') {
-            $tags = array_filter(array_map('trim', explode(',', $tags)));
-        } else {
-            $tags = [];
-        }
+        $tags = \App\Support\ArticleTags::clean($request->tags);
 
         $isPublished = (bool)$request->is_published;
 
@@ -131,12 +126,7 @@ class ArticleController extends Controller
 
         // Update Tags
         if ($request->has('tags')) {
-            $tags = $request->tags;
-            if (is_string($tags) && trim($tags) !== '') {
-                $data['tags'] = array_filter(array_map('trim', explode(',', $tags)));
-            } else {
-                $data['tags'] = [];
-            }
+            $data['tags'] = \App\Support\ArticleTags::clean($request->tags);
         }
 
         if ($request->hasFile('image')) {
