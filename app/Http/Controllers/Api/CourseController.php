@@ -340,18 +340,10 @@ class CourseController extends Controller
             return response()->json(['success' => false, 'message' => 'Sertifikat belum tersedia.'], 404);
         }
 
-        $totalMinutes = \App\Models\CourseLesson::whereHas('section', function($q) use ($course) {
-            $q->where('course_id', $course->id);
-        })->sum('duration_minutes');
+        $certificate->loadMissing(['course.instructor', 'user']);
 
-        $pdf = \Barryvdh\DomPDF\Facade\Pdf::loadView('pdf.certificate', [
-            'user' => $user,
-            'course' => $course,
-            'certificate' => $certificate,
-            'totalMinutes' => $totalMinutes
-        ])->setPaper('a4', 'landscape');
-
-        return $pdf->stream('Sertifikat-' . $course->slug . '.pdf');
+        return \App\Services\CertificateService::coursePdf($certificate)
+            ->stream('Sertifikat-' . $course->slug . '.pdf');
     }
 
     // =========================================================================
@@ -388,7 +380,26 @@ class CourseController extends Controller
             return response()->json(['success' => false, 'message' => 'File tidak ditemukan.'], 404);
         }
 
-        return \Illuminate\Support\Facades\Storage::disk('public')->download($lesson->file_path, $lesson->file_name ?? 'download');
+        $fullPath = \Illuminate\Support\Facades\Storage::disk('public')->path($lesson->file_path);
+        $downloadName = $lesson->file_name ?? basename($lesson->file_path);
+
+        // Materi PDF kursus ikut diberi watermark identitas peserta.
+        if (strtolower(pathinfo($fullPath, PATHINFO_EXTENSION)) === 'pdf') {
+            $stamped = \App\Services\PdfWatermark::stamp($fullPath, [
+                'name'    => $user->name,
+                'email'   => $user->email,
+                'user_id' => $user->id,
+                'ref'     => 'K' . $lesson->section->course->id,
+            ]);
+            if ($stamped) {
+                return response()->download($stamped, $downloadName, [
+                    'Content-Type'  => 'application/pdf',
+                    'Cache-Control' => 'private, no-store, max-age=0',
+                ])->deleteFileAfterSend(true);
+            }
+        }
+
+        return \Illuminate\Support\Facades\Storage::disk('public')->download($lesson->file_path, $downloadName);
     }
 
     // =========================================================================

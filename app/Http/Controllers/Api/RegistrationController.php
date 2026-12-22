@@ -23,6 +23,25 @@ class RegistrationController extends Controller
         }
 
         $registrations = Registration::with('event')->where('user_id', $user->id)->latest()->get();
+
+        // Samakan aturan akses dengan halaman Event Saya: link Zoom/sertifikat/rekaman
+        // hanya untuk pendaftaran yang sudah diverifikasi dan tier-nya berhak.
+        $registrations->each(function (Registration $reg) {
+            $reg->certificate_status = \App\Services\CertificateService::eventStatus($reg);
+            $event = $reg->event;
+            if (!$event) return;
+            $premium = in_array($reg->tier, ['premium', 'vip'], true);
+            if ($reg->status !== 'verified') {
+                $event->join_link = null;
+                $event->join_instructions = null;
+                $event->certificate_link = null;
+                $event->recording_link = null;
+            } else {
+                if ($event->certificate_tier === 'premium' && !$premium) $event->certificate_link = null;
+                if ($event->recording_tier === 'premium' && !$premium) $event->recording_link = null;
+            }
+        });
+
         return response()->json(['success' => true, 'data' => $registrations]);
     }
 

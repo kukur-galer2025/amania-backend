@@ -112,6 +112,13 @@ Route::post('/ai/event-assistant/feedback', [\App\Http\Controllers\Api\EventAssi
 Route::get('/courses/lessons/{lessonId}/download', [CourseController::class, 'downloadLessonFile']);
 Route::get('/my-courses/{slug}/certificate', [CourseController::class, 'downloadCertificate']);
 
+// Verifikasi keaslian sertifikat (publik, dipakai QR di sertifikat)
+Route::get('/certificates/verify/{code}', [\App\Http\Controllers\Api\CertificateController::class, 'verify'])->middleware('throttle:30,1');
+
+// Pratinjau gratis e-book (halaman 1–10)
+Route::get('/e-products/{slug}/preview', [EProductController::class, 'previewInfo'])->middleware('throttle:60,1');
+Route::get('/e-products/{slug}/preview.pdf', [EProductController::class, 'previewFile'])->middleware('throttle:60,1');
+
 // 🚀 Direct Download E-Product Material via Signed URL (Tanpa Auth Header)
 Route::get('/e-product-materials/{id}/direct-download', [EProductController::class, 'directDownload']);
 
@@ -170,6 +177,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/checkout/course', [EProductCheckoutController::class, 'purchaseCourse']);
 
     Route::get('/my-courses', [CourseController::class, 'myCourses']);
+    Route::get('/my-certificates/courses', [\App\Http\Controllers\Api\CertificateController::class, 'myCourseCertificates']);
     Route::get('/my-course-transactions', [CourseController::class, 'myTransactions']);
     Route::post('/course-transactions/{id}/reupload', [EProductCheckoutController::class, 'reuploadPaymentProofCourse']);
     Route::get('/courses/{slug}/learn', [CourseController::class, 'learnCourse']);
@@ -198,6 +206,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/courses/lessons/{lessonId}/mentor-chats', [CourseController::class, 'clearMentorChats']);
     Route::post('/courses/lessons/{lessonId}/mentor', [CourseController::class, 'askMentor']);
 
+    Route::get('/my-events/{slug}/certificate', [MyEventController::class, 'certificate'])->middleware('throttle:20,1');
     Route::get('/my-events/{slug}', [MyEventController::class, 'show']);
     Route::get('/my-events/{slug}/download-poster', [MyEventController::class, 'downloadPoster']);
     Route::get('/my-events/materials/{id}/download', [MyEventController::class, 'downloadMaterial']);

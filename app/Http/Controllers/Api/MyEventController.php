@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Event;
 use App\Models\Material; 
 use App\Models\Registration;
+use App\Services\CertificateService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
@@ -40,6 +41,11 @@ class MyEventController extends Controller
             if (!$registration) {
                 return response()->json(['success' => false, 'message' => 'Akses ditolak. Anda belum terdaftar di event ini.'], 403);
             }
+
+            // Status sertifikat otomatis (ready / waiting / locked / pending)
+            $registration->setRelation('event', $event);
+            $registration->certificate_status = CertificateService::eventStatus($registration);
+            $registration->unsetRelation('event');
 
             $event->user_registration = $registration;
 
@@ -91,6 +97,48 @@ class MyEventController extends Controller
             Log::error("Error MyEvent Detail: " . $e->getMessage()); 
             return response()->json(['success' => false, 'message' => 'Terjadi kesalahan pada server'], 500);
         }
+    }
+
+    /**
+     * Unduh sertifikat event otomatis (PDF dengan nomor & QR verifikasi).
+     */
+    public function certificate(Request $request, $slug)
+    {
+        $user = $request->user();
+        $event = Event::with('organizer')->where('slug', $slug)->first();
+        if (!$event) {
+            return response()->json(['success' => false, 'message' => 'Event tidak ditemukan'], 404);
+        }
+
+        $registration = Registration::where('user_id', $user->id)
+            ->where('event_id', $event->id)
+            ->whereIn('status', ['pending', 'verified'])
+            ->orderByRaw("status = 'verified' desc")
+            ->first();
+        if (!$registration) {
+            return response()->json(['success' => false, 'message' => 'Anda belum terdaftar di event ini.'], 403);
+        }
+
+        $registration->setRelation('event', $event);
+        $registration->setRelation('user', $user);
+
+        switch (CertificateService::eventStatus($registration)) {
+            case CertificateService::PENDING:
+                return response()->json(['success' => false, 'message' => 'Sertifikat tersedia setelah pembayaran diverifikasi.'], 403);
+            case CertificateService::LOCKED:
+                return response()->json(['success' => false, 'message' => 'Sertifikat event ini khusus peserta Premium.'], 403);
+            case CertificateService::WAITING:
+                return response()->json(['success' => false, 'message' => 'Sertifikat bisa diunduh setelah event selesai.'], 403);
+        }
+
+        try {
+            $pdf = CertificateService::eventPdf($registration);
+        } catch (\Throwable $e) {
+            Log::error('Gagal membuat sertifikat event: ' . $e->getMessage());
+            return response()->json(['success' => false, 'message' => 'Sertifikat gagal dibuat. Coba lagi beberapa saat.'], 500);
+        }
+
+        return $pdf->download('Sertifikat-' . $event->slug . '.pdf');
     }
 
     /**
